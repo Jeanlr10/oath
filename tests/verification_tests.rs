@@ -834,3 +834,75 @@ fn verifies_forall_inductive_vec_push_and_rejects_false_forall() {
     let err = compile_and_verify(false_post).unwrap_err();
     assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn elf64_backend_compiles_and_executes_all_examples() {
+    use std::process::Command;
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "examples/bank_account.oath",
+            "Final balance:\n300\nRemaining headroom:\n200\n",
+        ),
+        (
+            "examples/verified_algorithms.oath",
+            "midpoint(10, 20) =\n15\nnums[2] =\n30\ncount_steps(42) =\n42\ndouble_recursive(21) =\n42\n",
+        ),
+        (
+            "examples/binary_search.oath",
+            "binary_search(42) =\n3\nbinary_search(50) (not found == len 6) =\n6\n",
+        ),
+        (
+            "examples/verified_stack.oath",
+            "Popped top element:\n30\n",
+        ),
+        (
+            "examples/collatz_divergent.oath",
+            "collatz steps(27) =\n111\n",
+        ),
+        (
+            "examples/mini_lexer.oath",
+            "lex_and_sum(\"2+3*4!\") =\n31\ntoken_score(Digit(7)) =\n7\n",
+        ),
+        (
+            "examples/modular/main.oath",
+            "Clamped point sum =\n142\n",
+        ),
+        (
+            "examples/compiler_plumbing.oath",
+            "args count =\n1\nread back length =\n10\nsymbol value =\n42\n",
+        ),
+        (
+            "examples/x86_encoder_verified.oath",
+            "Encoded mov rax, 42 length =\n7\nModRM byte =\n192\nsum_bounded_slice =\n1000\n",
+        ),
+    ];
+
+    for (i, (path, expected_stdout)) in cases.iter().enumerate() {
+        let (elf, _) = oath::compile_to_elf64_file(std::path::Path::new(path))
+            .unwrap_or_else(|e| panic!("failed to compile `{}` to ELF64: {:?}", path, e));
+        assert_eq!(&elf[0..4], &[0x7F, b'E', b'L', b'F'], "bad ELF magic for {}", path);
+        let bin_path = std::env::temp_dir().join(format!("oath_elf_test_{}_{}", std::process::id(), i));
+        oath::elf64::write_executable(&bin_path, &elf).expect("write ELF64");
+        let output = Command::new(&bin_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to execute ELF64 for `{}`: {}", path, e));
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            output.status.success(),
+            "ELF64 for `{}` exited with status {:?}, stderr: {}",
+            path,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.as_ref(),
+            *expected_stdout,
+            "stdout mismatch for ELF64 `{}`",
+            path
+        );
+    }
+    let _ = std::fs::remove_file("/tmp/oath_m2_demo.txt");
+}

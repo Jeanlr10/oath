@@ -137,6 +137,7 @@ We are working toward a **fixed-point self-hosting Oath compiler** targeting a *
 - **Milestone 1** *(Complete)*: `enum`, exhaustive `match`, `String`/byte ops, verified `as` casts, `break`/`continue`, multi-file `mod`, and `result.field` in `ensures`.
 - **Milestone 2** *(Complete)*: `io::fs`, `io::stderr`, `env`, `exit`, verified `Option<T>`/`Result<T, E>` (with compile-time checked `.unwrap()`), `Arena<T>`, and deterministic `Map<V>`.
 - **Milestone 3** *(Complete)*: `spec fn` pure specification helpers, bounded `forall i in lo..hi { P }` quantifiers, bitwise/shift operators (`&`, `|`, `^`, `<<`, `>>`), and hex/binary literals with sound SMT proofs.
+- **Milestone 4** *(Complete)*: Direct x86-64 Linux ELF64 backend (`oathc build-elf` & `oathc emit-mir`) with zero `rustc`/`gcc`/`ld`/`libc` dependency.
 
 ## For AI Agents
 

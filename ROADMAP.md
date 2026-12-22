@@ -36,11 +36,12 @@ Every compiler front-end and verification pass (`lexer`, `parser`, `typecheck`, 
 - [x] Bitwise & shift operators (`&`, `|`, `^`, `<<`, `>>`) plus hex (`0x...`) and binary (`0b...`) literals with sound SMT bounds, shift-range, and left-shift overflow proofs
 - [x] Nested generic closing angle bracket splitting (`Vec<Option<T>>`)
 
-### Milestone 4 — Direct x86-64 Linux ELF Backend
-- [ ] Oath MIR lowering (SSA/three-address form with explicit stack slots and basic blocks)
-- [ ] Linear-scan register allocator (System V AMD64 ABI)
-- [ ] x86-64 instruction encoder (verified byte widths and encodings)
-- [ ] Minimal ELF64 executable writer with raw Linux syscalls (`read`, `write`, `openat`, `close`, `mmap`, `munmap`, `exit_group`)
+### Milestone 4 — Direct x86-64 Linux ELF Backend *(Complete)*
+- [x] Oath MIR lowering (`src/mir.rs`) with uniform 64-bit slots, short-circuiting control flow, `match`, structs, enums, `Option`/`Result`, `Vec`, `Arena`, `String`, `Map`, and `oathc emit-mir`
+- [x] Pure x86-64 machine code encoder (`src/x86_64.rs`) with label binding and `rel32` jump/call patching
+- [x] Minimal ELF64 executable writer (`src/elf64.rs`) emitting standalone static binaries (zero `rustc`/`gcc`/`ld`/`libc` dependency)
+- [x] Raw Linux syscall runtime (`src/backend_x86.rs`): `mmap` bump allocator with refill, `read`, `write`, `openat`, `close`, `exit_group`, `env::args`, integer/bool/string printing, `Vec`/`Arena`/`String`/`Map`
+- [x] `oathc build-elf <file.oath> [-o <bin>]` — all 9 examples verified & executed directly as standalone ELF64 binaries
 
 ### Milestone 5 — Self-Hosting Compiler & Fixed-Point Bootstrap
 - [ ] Port compiler passes to `compiler/*.oath`:

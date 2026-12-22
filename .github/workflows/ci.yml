@@ -28,7 +28,10 @@ jobs:
       - name: Ensure underpromising example is rejected
         run: |
           ! cargo run -- verify examples/rejected_underpromise.oath
-      - name: Build native binary from Oath source
+      - name: Build native binary via rustc and standalone ELF64
         run: |
           cargo run -- build examples/binary_search.oath -o /tmp/oath_bsearch
           /tmp/oath_bsearch
+          cargo run -- build-elf examples/x86_encoder_verified.oath -o /tmp/oath_x86_elf
+          file /tmp/oath_x86_elf
+          /tmp/oath_x86_elf

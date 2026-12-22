@@ -1,6 +1,10 @@
 use oath::codegen::emit_rust;
 use oath::compile_and_verify_file;
+use oath::elf64;
 use oath::interp::run_program;
+use oath::loader;
+use oath::mir;
+use oath::typecheck;
 use oath::verifier::VerificationReport;
 use std::env;
 use std::fs;
@@ -14,7 +18,9 @@ fn print_usage() {
     eprintln!("  oathc verify [--json] <file.oath>   Verify safety, effects, and anti-underpromising contracts");
     eprintln!("  oathc run <file.oath>               Verify and execute main()");
     eprintln!("  oathc emit-rust <file.oath> [out]   Verify and emit verified Rust source");
-    eprintln!("  oathc build <file.oath> [-o <bin>]  Verify and compile to a native executable via rustc -O");
+    eprintln!("  oathc emit-mir <file.oath>          Verify and print Oath MIR");
+    eprintln!("  oathc build <file.oath> [-o <bin>]  Verify and compile via rustc -O");
+    eprintln!("  oathc build-elf <file.oath> [-o <bin>]  Verify and emit standalone x86-64 ELF64 (zero rustc/libc)");
 }
 
 fn json_escape(s: &str) -> String {
@@ -168,6 +174,48 @@ fn main() {
             } else {
                 print!("{}", rust_src);
             }
+        }
+        "emit-mir" => {
+            let loaded = loader::load_program_from_file(Path::new(path)).unwrap_or_else(|diags| {
+                for d in diags {
+                    eprintln!("{}", d.render_with_source(path, &src));
+                }
+                process::exit(1);
+            });
+            let checked = typecheck::check_program(&loaded).unwrap_or_else(|diags| {
+                for d in diags {
+                    eprintln!("{}", d.render_with_source(path, &src));
+                }
+                process::exit(1);
+            });
+            let m = mir::lower_program(&loaded, &checked);
+            print!("{}", mir::format_mir(&m));
+        }
+        "build-elf" => {
+            let out_bin = if extra_args.len() >= 2 && extra_args[0] == "-o" {
+                PathBuf::from(&extra_args[1])
+            } else if extra_args.is_empty() {
+                default_bin_name(path)
+            } else {
+                eprintln!("error: unexpected arguments to `build-elf`; expected `oathc build-elf <file.oath> [-o <bin>]`");
+                process::exit(1);
+            };
+
+            let (elf, _report) = oath::compile_to_elf64_file(Path::new(path)).unwrap_or_else(|diags| {
+                for d in diags {
+                    eprintln!("{}", d.render_with_source(path, &src));
+                }
+                process::exit(1);
+            });
+            if let Err(e) = elf64::write_executable(&out_bin, &elf) {
+                eprintln!("error: failed to write ELF64 `{}`: {}", out_bin.display(), e);
+                process::exit(1);
+            }
+            println!(
+                "Built standalone verified x86-64 ELF64: `{}` ({} bytes, zero rustc/libc)",
+                out_bin.display(),
+                elf.len()
+            );
         }
         "build" => {
             let out_bin = if extra_args.len() >= 2 && extra_args[0] == "-o" {
