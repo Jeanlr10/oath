@@ -8,10 +8,14 @@ When writing `.oath` programs, **you cannot underpromise** what a function needs
    - Functions are **pure, total, and panic-free** by default.
    - Declare **every** effect used (and **no** unused effects):
      - `io::stdout` — `println(...)`
-     - `alloc` — `Vec::push(...)`
+     - `io::stderr` — `eprintln(...)`
+     - `io::fs` — `fs::read_to_string(...)`, `fs::write(...)`
+     - `alloc` — `Vec::push(...)`, `String::from/push_byte/push_str`, `Arena::alloc`, `Map::insert`, `fs::read_to_string`, `env::args`
+     - `env` — `env::args()`
+     - `exit` — `process::exit(code)`
      - `diverge` — `while` loops or recursion without `decreases { ... }`
      - `panic` — `panic(...)`
-     - `io::stdin`, `io::fs` — reserved I/O effects
+     - `io::stdin` — reserved I/O effect
 
 2. **Mandatory, Non-Trivial Contracts**
    - Any function returning a non-unit type (`-> T`) **must** have an `ensures { ... }` clause referencing `result`.

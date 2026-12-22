@@ -1,0 +1,61 @@
+// Milestone 2 Showcase: Compiler Plumbing in Oath
+// Demonstrates:
+// - `Arena<Node>` with compile-time bounds-checked `.get(id)` and `does [alloc]`
+// - `Map<usize>` deterministic symbol table proving `.get(k).unwrap()` safe after `.insert(...)`
+// - `Option<usize>` and `Result<String, String>` exhaustive `match`
+// - Real system effects: `io::fs`, `io::stderr`, `env`, `io::stdout`, `alloc`
+
+struct Node {
+    tag: u64,
+    value: u64,
+}
+
+fn build_symbol_table() -> u64
+    does [alloc]
+    ensures { result == 42 }
+{
+    let mut arena: Arena<Node> = Arena::new();
+    let id0: usize = arena.alloc(Node { tag: 1, value: 42 });
+    assert(id0 < arena.len());
+    let n0: Node = arena.get(id0);
+
+    let mut syms: Map<usize> = Map::new();
+    syms.insert("answer", id0);
+    assert(syms.contains("answer"));
+    let opt: Option<usize> = syms.get("answer");
+    let found_id: usize = opt.unwrap();
+    assert(found_id == id0);
+
+    n0.value
+}
+
+fn main()
+    does [alloc, env, io::fs, io::stderr, io::stdout]
+{
+    let val: u64 = build_symbol_table();
+    let args: Vec<String> = env::args();
+    println("args count =");
+    println(args.len());
+
+    let path: str = "/tmp/oath_m2_demo.txt";
+    let wres: Result<(), String> = fs::write(path, "oath-m2-ok");
+    if wres.is_err() {
+        eprintln("write failed:");
+        eprintln(wres.unwrap_err());
+    } else {
+        let rres: Result<String, String> = fs::read_to_string(path);
+        match rres {
+            Ok(content) => {
+                println("read back length =");
+                println(content.len());
+            }
+            Err(msg) => {
+                eprintln("read failed:");
+                eprintln(msg);
+            }
+        }
+    }
+
+    println("symbol value =");
+    println(val);
+}

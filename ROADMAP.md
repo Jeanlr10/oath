@@ -24,10 +24,11 @@ Every compiler front-end and verification pass (`lexer`, `parser`, `typecheck`, 
 - [x] Multi-file module loading (`mod name;`)
 - [x] `result.field` reasoning in `ensures` clauses for struct-returning functions
 
-### Milestone 2 — System Effects & Standard Collections
-- [ ] Real `io::fs` (`read_to_string`, `write`), `io::stderr` (`eprintln`), `env::args`, and exit codes
-- [ ] Standard `Option<T>` and `Result<T, E>` (with verified `unwrap` proving `is_some`/`is_ok`)
-- [ ] Verified arena allocator (`Arena<T>` with typed index IDs) and open-addressing hash map
+### Milestone 2 — System Effects & Standard Collections *(Complete)*
+- [x] Real `io::fs` (`fs::read_to_string`, `fs::write`), `io::stderr` (`eprintln`), `env` (`env::args`), and `exit` (`process::exit`)
+- [x] Standard `Option<T>` and `Result<T, E>` (with verified `.unwrap()` / `.unwrap_err()` proving `is_some`/`is_ok`/`is_err` and exhaustive `match`)
+- [x] Verified arena allocator (`Arena<T>` with bounds-checked `.get(id)`) and deterministic map (`Map<V>` tracking key presence)
+- [x] Shrunk debug stack frames (`#[inline(never)]` helpers) so plain `cargo test` passes on default 2 MB threads
 
 ### Milestone 3 — Verifier Upgrades for Self-Verification
 - [ ] `spec fn` pure specification helpers callable inside `requires`/`ensures`/`invariant`

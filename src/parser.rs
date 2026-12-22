@@ -61,8 +61,19 @@ fn rewrite_type(ty: &mut Type, enums: &HashSet<String>) {
                 *ty = Type::Enum(name.clone());
             }
         }
-        Type::Ref(t) | Type::MutRef(t) | Type::Slice(t) | Type::Array(t, _) | Type::Vec(t) => {
+        Type::Ref(t)
+        | Type::MutRef(t)
+        | Type::Slice(t)
+        | Type::Array(t, _)
+        | Type::Vec(t)
+        | Type::Option(t)
+        | Type::Arena(t)
+        | Type::Map(t) => {
             rewrite_type(t, enums);
+        }
+        Type::Result(t, e) => {
+            rewrite_type(t, enums);
+            rewrite_type(e, enums);
         }
         _ => {}
     }
@@ -116,8 +127,19 @@ fn rewrite_block(block: &mut Block, enums: &HashSet<String>) {
 
 fn rewrite_expr(expr: &mut Expr, enums: &HashSet<String>) {
     match &mut expr.kind {
-        ExprKind::Old(inner) | ExprKind::StringFrom(inner) | ExprKind::Unary { expr: inner, .. } => {
+        ExprKind::Old(inner)
+        | ExprKind::StringFrom(inner)
+        | ExprKind::OptSome(inner)
+        | ExprKind::ResOk(inner)
+        | ExprKind::ResErr(inner)
+        | ExprKind::FsReadToString(inner)
+        | ExprKind::ProcessExit(inner)
+        | ExprKind::Unary { expr: inner, .. } => {
             rewrite_expr(inner, enums);
+        }
+        ExprKind::FsWrite { path, content } => {
+            rewrite_expr(path, enums);
+            rewrite_expr(content, enums);
         }
         ExprKind::Cast { expr: inner, ty } => {
             rewrite_expr(inner, enums);
@@ -396,7 +418,7 @@ impl Parser {
                                 DiagKind::ParseError,
                                 eff_span,
                                 format!(
-                                    "unknown effect `{}` (valid: io::stdout, io::stdin, io::fs, alloc, diverge, panic)",
+                                    "unknown effect `{}` (valid: io::stdout, io::stderr, io::stdin, io::fs, alloc, env, exit, diverge, panic)",
                                     eff_name
                                 ),
                             ));
@@ -497,6 +519,32 @@ impl Parser {
                     let elem = self.parse_type()?;
                     self.expect(&TokenKind::Gt, "`>`")?;
                     return Ok(Type::Vec(Box::new(elem)));
+                }
+                if s == "Option" && matches!(self.cur().kind, TokenKind::Lt) {
+                    self.bump();
+                    let inner = self.parse_type()?;
+                    self.expect(&TokenKind::Gt, "`>`")?;
+                    return Ok(Type::Option(Box::new(inner)));
+                }
+                if s == "Result" && matches!(self.cur().kind, TokenKind::Lt) {
+                    self.bump();
+                    let ok_t = self.parse_type()?;
+                    self.expect(&TokenKind::Comma, "`,`")?;
+                    let err_t = self.parse_type()?;
+                    self.expect(&TokenKind::Gt, "`>`")?;
+                    return Ok(Type::Result(Box::new(ok_t), Box::new(err_t)));
+                }
+                if s == "Arena" && matches!(self.cur().kind, TokenKind::Lt) {
+                    self.bump();
+                    let elem = self.parse_type()?;
+                    self.expect(&TokenKind::Gt, "`>`")?;
+                    return Ok(Type::Arena(Box::new(elem)));
+                }
+                if s == "Map" && matches!(self.cur().kind, TokenKind::Lt) {
+                    self.bump();
+                    let val_t = self.parse_type()?;
+                    self.expect(&TokenKind::Gt, "`>`")?;
+                    return Ok(Type::Map(Box::new(val_t)));
                 }
                 Ok(match s.as_str() {
                     "bool" => Type::Bool,
@@ -1205,6 +1253,194 @@ impl Parser {
                         ));
                     }
                 }
+                if name == "Arena" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc != "new" {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown associated function `Arena::{}` (expected `new`)", assoc),
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::ArenaNew,
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "Map" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc != "new" {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown associated function `Map::{}` (expected `new`)", assoc),
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::MapNew,
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "fs" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc == "read_to_string" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let path = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::FsReadToString(Box::new(path)),
+                            span: tok.span.merge(end),
+                        });
+                    } else if assoc == "write" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let path = self.parse_expr()?;
+                        self.expect(&TokenKind::Comma, "`,`")?;
+                        let content = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::FsWrite {
+                                path: Box::new(path),
+                                content: Box::new(content),
+                            },
+                            span: tok.span.merge(end),
+                        });
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!(
+                                "unknown function `fs::{}` (expected `read_to_string` or `write`)",
+                                assoc
+                            ),
+                        ));
+                    }
+                }
+                if name == "env" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc != "args" {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown function `env::{}` (expected `args`)", assoc),
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::EnvArgs,
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "process" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc != "exit" {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown function `process::{}` (expected `exit`)", assoc),
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let code = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::ProcessExit(Box::new(code)),
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "Option" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc == "Some" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let inner = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::OptSome(Box::new(inner)),
+                            span: tok.span.merge(end),
+                        });
+                    } else if assoc == "None" {
+                        return Ok(Expr {
+                            kind: ExprKind::OptNone,
+                            span: tok.span.merge(asp),
+                        });
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown `Option` variant `{}`", assoc),
+                        ));
+                    }
+                }
+                if name == "Result" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc == "Ok" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let inner = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::ResOk(Box::new(inner)),
+                            span: tok.span.merge(end),
+                        });
+                    } else if assoc == "Err" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let inner = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::ResErr(Box::new(inner)),
+                            span: tok.span.merge(end),
+                        });
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!("unknown `Result` variant `{}`", assoc),
+                        ));
+                    }
+                }
+                if name == "Some" && matches!(self.cur().kind, TokenKind::LParen) {
+                    self.bump();
+                    let inner = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::OptSome(Box::new(inner)),
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "None" && !matches!(self.cur().kind, TokenKind::ColonColon) {
+                    return Ok(Expr {
+                        kind: ExprKind::OptNone,
+                        span: tok.span,
+                    });
+                }
+                if name == "Ok" && matches!(self.cur().kind, TokenKind::LParen) {
+                    self.bump();
+                    let inner = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::ResOk(Box::new(inner)),
+                        span: tok.span.merge(end),
+                    });
+                }
+                if name == "Err" && matches!(self.cur().kind, TokenKind::LParen) {
+                    self.bump();
+                    let inner = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    return Ok(Expr {
+                        kind: ExprKind::ResErr(Box::new(inner)),
+                        span: tok.span.merge(end),
+                    });
+                }
                 if matches!(self.cur().kind, TokenKind::ColonColon) {
                     self.bump();
                     let (variant, vsp) = self.expect_ident()?;
@@ -1317,10 +1553,60 @@ impl Parser {
                 self.bump();
                 Ok(Pattern::Wildcard)
             }
+            TokenKind::Ident(ref s) if s == "None" && !matches!(self.peek(1).kind, TokenKind::ColonColon) => {
+                self.bump();
+                Ok(Pattern::OptNone)
+            }
+            TokenKind::Ident(ref s) if s == "Some" && matches!(self.peek(1).kind, TokenKind::LParen) => {
+                self.bump();
+                self.bump();
+                let (bname, _) = self.expect_ident()?;
+                self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Pattern::OptSome(bname))
+            }
+            TokenKind::Ident(ref s) if s == "Ok" && matches!(self.peek(1).kind, TokenKind::LParen) => {
+                self.bump();
+                self.bump();
+                let (bname, _) = self.expect_ident()?;
+                self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Pattern::ResOk(bname))
+            }
+            TokenKind::Ident(ref s) if s == "Err" && matches!(self.peek(1).kind, TokenKind::LParen) => {
+                self.bump();
+                self.bump();
+                let (bname, _) = self.expect_ident()?;
+                self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Pattern::ResErr(bname))
+            }
             TokenKind::Ident(enum_name) => {
                 self.bump();
                 self.expect(&TokenKind::ColonColon, "`::`")?;
                 let (variant, _) = self.expect_ident()?;
+                if enum_name == "Option" {
+                    if variant == "None" {
+                        return Ok(Pattern::OptNone);
+                    }
+                    if variant == "Some" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let (bname, _) = self.expect_ident()?;
+                        self.expect(&TokenKind::RParen, "`)`")?;
+                        return Ok(Pattern::OptSome(bname));
+                    }
+                }
+                if enum_name == "Result" {
+                    if variant == "Ok" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let (bname, _) = self.expect_ident()?;
+                        self.expect(&TokenKind::RParen, "`)`")?;
+                        return Ok(Pattern::ResOk(bname));
+                    }
+                    if variant == "Err" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let (bname, _) = self.expect_ident()?;
+                        self.expect(&TokenKind::RParen, "`)`")?;
+                        return Ok(Pattern::ResErr(bname));
+                    }
+                }
                 let mut bindings = Vec::new();
                 if matches!(self.cur().kind, TokenKind::LParen) {
                     self.bump();

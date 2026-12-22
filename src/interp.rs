@@ -9,6 +9,11 @@ pub enum Value {
     Int(i128),
     Str(String),
     Array(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    OptSome(Box<Value>),
+    OptNone,
+    ResOk(Box<Value>),
+    ResErr(Box<Value>),
     Struct {
         name: String,
         fields: BTreeMap<String, Value>,
@@ -37,6 +42,20 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
+            Value::Map(m) => {
+                write!(f, "Map {{ ")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, " }}")
+            }
+            Value::OptSome(v) => write!(f, "Some({})", v),
+            Value::OptNone => write!(f, "None"),
+            Value::ResOk(v) => write!(f, "Ok({})", v),
+            Value::ResErr(v) => write!(f, "Err({})", v),
             Value::Struct { name, fields } => {
                 write!(f, "{} {{ ", name)?;
                 for (i, (k, v)) in fields.iter().enumerate() {
@@ -73,6 +92,7 @@ enum EvalFlow {
     Return(Value),
     Break,
     Continue,
+    Exit(i32),
     Err(String),
 }
 
@@ -166,6 +186,7 @@ impl<'a> Interpreter<'a> {
         let result = match self.eval_block(&f.body, &mut env) {
             Ok(v) => Ok(v),
             Err(EvalFlow::Return(v)) => Ok(v),
+            Err(EvalFlow::Exit(code)) => Ok(Value::Int(code as i128)),
             Err(EvalFlow::Break) => Err("`break` outside of loop".to_string()),
             Err(EvalFlow::Continue) => Err("`continue` outside of loop".to_string()),
             Err(EvalFlow::Err(e)) => Err(e),
@@ -344,91 +365,7 @@ impl<'a> Interpreter<'a> {
                 }
                 UnaryOp::Ref | UnaryOp::MutRef | UnaryOp::Deref => self.eval_expr(inner, env),
             },
-            ExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    if !expect_bool(&lv, "`&&`")? {
-                        return Ok(Value::Bool(false));
-                    }
-                    let rv = self.eval_expr(rhs, env)?;
-                    Ok(Value::Bool(expect_bool(&rv, "`&&`")?))
-                }
-                BinOp::Or => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    if expect_bool(&lv, "`||`")? {
-                        return Ok(Value::Bool(true));
-                    }
-                    let rv = self.eval_expr(rhs, env)?;
-                    Ok(Value::Bool(expect_bool(&rv, "`||`")?))
-                }
-                BinOp::Implies => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    if !expect_bool(&lv, "`==>`")? {
-                        return Ok(Value::Bool(true));
-                    }
-                    let rv = self.eval_expr(rhs, env)?;
-                    Ok(Value::Bool(expect_bool(&rv, "`==>`")?))
-                }
-                BinOp::Eq => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    let rv = self.eval_expr(rhs, env)?;
-                    Ok(Value::Bool(lv == rv))
-                }
-                BinOp::Ne => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    let rv = self.eval_expr(rhs, env)?;
-                    Ok(Value::Bool(lv != rv))
-                }
-                BinOp::Add
-                | BinOp::Sub
-                | BinOp::Mul
-                | BinOp::Div
-                | BinOp::Mod
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge => {
-                    let lv = self.eval_expr(lhs, env)?;
-                    let rv = self.eval_expr(rhs, env)?;
-                    let a = expect_int(&lv, &format!("`{}`", op))?;
-                    let b = expect_int(&rv, &format!("`{}`", op))?;
-                    match op {
-                        BinOp::Add => a
-                            .checked_add(b)
-                            .map(Value::Int)
-                            .ok_or_else(|| EvalFlow::Err("integer overflow in `+`".to_string())),
-                        BinOp::Sub => a
-                            .checked_sub(b)
-                            .map(Value::Int)
-                            .ok_or_else(|| EvalFlow::Err("integer overflow in `-`".to_string())),
-                        BinOp::Mul => a
-                            .checked_mul(b)
-                            .map(Value::Int)
-                            .ok_or_else(|| EvalFlow::Err("integer overflow in `*`".to_string())),
-                        BinOp::Div => {
-                            if b == 0 {
-                                return Err(EvalFlow::Err("division by zero".to_string()));
-                            }
-                            a.checked_div(b)
-                                .map(Value::Int)
-                                .ok_or_else(|| EvalFlow::Err("integer overflow in `/`".to_string()))
-                        }
-                        BinOp::Mod => {
-                            if b == 0 {
-                                return Err(EvalFlow::Err("modulo by zero".to_string()));
-                            }
-                            a.checked_rem(b)
-                                .map(Value::Int)
-                                .ok_or_else(|| EvalFlow::Err("integer overflow in `%`".to_string()))
-                        }
-                        BinOp::Lt => Ok(Value::Bool(a < b)),
-                        BinOp::Le => Ok(Value::Bool(a <= b)),
-                        BinOp::Gt => Ok(Value::Bool(a > b)),
-                        BinOp::Ge => Ok(Value::Bool(a >= b)),
-                        _ => unreachable!(),
-                    }
-                }
-            },
+            ExprKind::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs, env),
             ExprKind::If {
                 cond,
                 then_block,
@@ -443,257 +380,116 @@ impl<'a> Interpreter<'a> {
                     Ok(Value::Unit)
                 }
             }
-            ExprKind::Call { callee, args } => {
-                if callee == "println" {
-                    let mut vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        vals.push(self.eval_expr(a, env)?);
-                    }
-                    if vals.is_empty() {
-                        println!();
-                    } else {
-                        let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
-                        println!("{}", rendered.join(" "));
-                    }
-                    return Ok(Value::Unit);
-                }
-                if callee == "panic" {
-                    let mut vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        vals.push(self.eval_expr(a, env)?);
-                    }
-                    let msg = if vals.is_empty() {
-                        "panic".to_string()
-                    } else {
-                        let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
-                        format!("panic: {}", rendered.join(" "))
-                    };
-                    return Err(EvalFlow::Err(msg));
-                }
-
-                let callee_fn = *self
-                    .functions
-                    .get(callee.as_str())
-                    .ok_or_else(|| EvalFlow::Err(format!("undefined function `{}`", callee)))?;
-
-                let mut arg_vals = Vec::with_capacity(args.len());
-                let mut mut_targets: Vec<Option<String>> = Vec::with_capacity(args.len());
-
-                for (i, arg) in args.iter().enumerate() {
-                    let is_mut_param = callee_fn
-                        .params
-                        .get(i)
-                        .map(|p| matches!(p.ty, Type::MutRef(_)))
-                        .unwrap_or(false);
-
-                    let target_var = if is_mut_param {
-                        match &arg.kind {
-                            ExprKind::Unary {
-                                op: UnaryOp::MutRef,
-                                expr: inner,
-                            } => match &inner.kind {
-                                ExprKind::Var(v) => Some(v.clone()),
-                                _ => None,
-                            },
-                            ExprKind::Var(v) => Some(v.clone()),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-
-                    arg_vals.push(self.eval_expr(arg, env)?);
-                    mut_targets.push(target_var);
-                }
-
-                let ret = self
-                    .call_fn(callee, &mut arg_vals)
-                    .map_err(EvalFlow::Err)?;
-
-                // Write back updated values for any `&mut` arguments
-                for (target, updated_val) in mut_targets.into_iter().zip(arg_vals.into_iter()) {
-                    if let Some(var_name) = target {
-                        if let Some(slot) = env.get_mut(&var_name) {
-                            *slot = updated_val;
-                        }
-                    }
-                }
-
-                Ok(ret)
-            }
+            ExprKind::Call { callee, args } => self.eval_call(callee, args, env),
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
-            } => {
-                if method == "push" && args.len() == 1 {
-                    let val = self.eval_expr(&args[0], env)?;
-                    let vname = match &receiver.kind {
-                        ExprKind::Var(v) => v.clone(),
-                        _ => {
-                            return Err(EvalFlow::Err(
-                                "`push` receiver must be a variable".to_string(),
-                            ));
-                        }
-                    };
-                    let slot = env
-                        .get_mut(&vname)
-                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
-                    match slot {
-                        Value::Array(elems) => {
-                            elems.push(val);
-                            return Ok(Value::Unit);
-                        }
-                        other => {
-                            return Err(EvalFlow::Err(format!(
-                                "value `{}` has no method `push`",
-                                other
-                            )));
-                        }
-                    }
+            } => self.eval_method_call(receiver, method, args, env),
+            ExprKind::Match { scrutinee, arms } => self.eval_match(scrutinee, arms, env),
+            ExprKind::Block(b) => self.eval_block(b, env),
+            other => self.eval_other_expr(other, env),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_binary(
+        &self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        env: &mut Env,
+    ) -> Result<Value, EvalFlow> {
+        match op {
+            BinOp::And => {
+                let lv = self.eval_expr(lhs, env)?;
+                if !expect_bool(&lv, "`&&`")? {
+                    return Ok(Value::Bool(false));
                 }
-                if method == "pop" && args.is_empty() {
-                    let vname = match &receiver.kind {
-                        ExprKind::Var(v) => v.clone(),
-                        _ => {
-                            return Err(EvalFlow::Err(
-                                "`pop` receiver must be a variable".to_string(),
-                            ));
-                        }
-                    };
-                    let slot = env
-                        .get_mut(&vname)
-                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
-                    match slot {
-                        Value::Array(elems) => {
-                            return elems
-                                .pop()
-                                .ok_or_else(|| EvalFlow::Err("pop on empty Vec".to_string()));
-                        }
-                        other => {
-                            return Err(EvalFlow::Err(format!(
-                                "value `{}` has no method `pop`",
-                                other
-                            )));
-                        }
-                    }
+                let rv = self.eval_expr(rhs, env)?;
+                Ok(Value::Bool(expect_bool(&rv, "`&&`")?))
+            }
+            BinOp::Or => {
+                let lv = self.eval_expr(lhs, env)?;
+                if expect_bool(&lv, "`||`")? {
+                    return Ok(Value::Bool(true));
                 }
-                if method == "push_byte" && args.len() == 1 {
-                    let val = self.eval_expr(&args[0], env)?;
-                    let b = expect_int(&val, "`push_byte`")?;
-                    let vname = match &receiver.kind {
-                        ExprKind::Var(v) => v.clone(),
-                        _ => {
-                            return Err(EvalFlow::Err(
-                                "`push_byte` receiver must be a variable".to_string(),
-                            ));
-                        }
-                    };
-                    let slot = env
-                        .get_mut(&vname)
-                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
-                    match slot {
-                        Value::Str(s) => {
-                            s.push((b as u8) as char);
-                            return Ok(Value::Unit);
-                        }
-                        other => {
-                            return Err(EvalFlow::Err(format!(
-                                "value `{}` has no method `push_byte`",
-                                other
-                            )));
-                        }
-                    }
+                let rv = self.eval_expr(rhs, env)?;
+                Ok(Value::Bool(expect_bool(&rv, "`||`")?))
+            }
+            BinOp::Implies => {
+                let lv = self.eval_expr(lhs, env)?;
+                if !expect_bool(&lv, "`==>`")? {
+                    return Ok(Value::Bool(true));
                 }
-                if method == "push_str" && args.len() == 1 {
-                    let val = self.eval_expr(&args[0], env)?;
-                    let add = match val {
-                        Value::Str(s) => s,
-                        other => {
-                            return Err(EvalFlow::Err(format!(
-                                "expected `str` in `push_str`, found `{}`",
-                                other
-                            )));
+                let rv = self.eval_expr(rhs, env)?;
+                Ok(Value::Bool(expect_bool(&rv, "`==>`")?))
+            }
+            BinOp::Eq => {
+                let lv = self.eval_expr(lhs, env)?;
+                let rv = self.eval_expr(rhs, env)?;
+                Ok(Value::Bool(lv == rv))
+            }
+            BinOp::Ne => {
+                let lv = self.eval_expr(lhs, env)?;
+                let rv = self.eval_expr(rhs, env)?;
+                Ok(Value::Bool(lv != rv))
+            }
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge => {
+                let lv = self.eval_expr(lhs, env)?;
+                let rv = self.eval_expr(rhs, env)?;
+                let a = expect_int(&lv, &format!("`{}`", op))?;
+                let b = expect_int(&rv, &format!("`{}`", op))?;
+                match op {
+                    BinOp::Add => a
+                        .checked_add(b)
+                        .map(Value::Int)
+                        .ok_or_else(|| EvalFlow::Err("integer overflow in `+`".to_string())),
+                    BinOp::Sub => a
+                        .checked_sub(b)
+                        .map(Value::Int)
+                        .ok_or_else(|| EvalFlow::Err("integer overflow in `-`".to_string())),
+                    BinOp::Mul => a
+                        .checked_mul(b)
+                        .map(Value::Int)
+                        .ok_or_else(|| EvalFlow::Err("integer overflow in `*`".to_string())),
+                    BinOp::Div => {
+                        if b == 0 {
+                            return Err(EvalFlow::Err("division by zero".to_string()));
                         }
-                    };
-                    let vname = match &receiver.kind {
-                        ExprKind::Var(v) => v.clone(),
-                        _ => {
-                            return Err(EvalFlow::Err(
-                                "`push_str` receiver must be a variable".to_string(),
-                            ));
+                        a.checked_div(b)
+                            .map(Value::Int)
+                            .ok_or_else(|| EvalFlow::Err("integer overflow in `/`".to_string()))
+                    }
+                    BinOp::Mod => {
+                        if b == 0 {
+                            return Err(EvalFlow::Err("modulo by zero".to_string()));
                         }
-                    };
-                    let slot = env
-                        .get_mut(&vname)
-                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
-                    match slot {
-                        Value::Str(s) => {
-                            s.push_str(&add);
-                            return Ok(Value::Unit);
-                        }
-                        other => {
-                            return Err(EvalFlow::Err(format!(
-                                "value `{}` has no method `push_str`",
-                                other
-                            )));
-                        }
+                        a.checked_rem(b)
+                            .map(Value::Int)
+                            .ok_or_else(|| EvalFlow::Err("integer overflow in `%`".to_string()))
                     }
-                }
-                let recv = self.eval_expr(receiver, env)?;
-                if method == "len" && args.is_empty() {
-                    match recv {
-                        Value::Array(elems) => Ok(Value::Int(elems.len() as i128)),
-                        Value::Str(s) => Ok(Value::Int(s.len() as i128)),
-                        other => Err(EvalFlow::Err(format!(
-                            "value `{}` has no method `len`",
-                            other
-                        ))),
-                    }
-                } else if method == "is_empty" && args.is_empty() {
-                    match recv {
-                        Value::Array(elems) => Ok(Value::Bool(elems.is_empty())),
-                        Value::Str(s) => Ok(Value::Bool(s.is_empty())),
-                        other => Err(EvalFlow::Err(format!(
-                            "value `{}` has no method `is_empty`",
-                            other
-                        ))),
-                    }
-                } else if method == "as_str" && args.is_empty() {
-                    match recv {
-                        Value::Str(s) => Ok(Value::Str(s)),
-                        other => Err(EvalFlow::Err(format!(
-                            "value `{}` has no method `as_str`",
-                            other
-                        ))),
-                    }
-                } else if method == "byte_at" && args.len() == 1 {
-                    let idx_val = self.eval_expr(&args[0], env)?;
-                    let idx = expect_int(&idx_val, "`byte_at` index")?;
-                    match recv {
-                        Value::Str(s) => {
-                            let bytes = s.as_bytes();
-                            if idx < 0 || (idx as usize) >= bytes.len() {
-                                return Err(EvalFlow::Err(format!(
-                                    "byte index out of bounds: {} for length {}",
-                                    idx,
-                                    bytes.len()
-                                )));
-                            }
-                            Ok(Value::Int(bytes[idx as usize] as i128))
-                        }
-                        other => Err(EvalFlow::Err(format!(
-                            "value `{}` has no method `byte_at`",
-                            other
-                        ))),
-                    }
-                } else {
-                    Err(EvalFlow::Err(format!(
-                        "unknown method `{}` on `{}`",
-                        method, recv
-                    )))
+                    BinOp::Lt => Ok(Value::Bool(a < b)),
+                    BinOp::Le => Ok(Value::Bool(a <= b)),
+                    BinOp::Gt => Ok(Value::Bool(a > b)),
+                    BinOp::Ge => Ok(Value::Bool(a >= b)),
+                    _ => unreachable!(),
                 }
             }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_other_expr(&self, kind: &ExprKind, env: &mut Env) -> Result<Value, EvalFlow> {
+        match kind {
             ExprKind::Field { base, field } => {
                 let b = self.eval_expr(base, env)?;
                 match b {
@@ -745,7 +541,53 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Value::Array(vals))
             }
-            ExprKind::VecNew => Ok(Value::Array(Vec::new())),
+            ExprKind::VecNew | ExprKind::ArenaNew => Ok(Value::Array(Vec::new())),
+            ExprKind::MapNew => Ok(Value::Map(BTreeMap::new())),
+            ExprKind::OptSome(inner) => Ok(Value::OptSome(Box::new(self.eval_expr(inner, env)?))),
+            ExprKind::OptNone => Ok(Value::OptNone),
+            ExprKind::ResOk(inner) => Ok(Value::ResOk(Box::new(self.eval_expr(inner, env)?))),
+            ExprKind::ResErr(inner) => Ok(Value::ResErr(Box::new(self.eval_expr(inner, env)?))),
+            ExprKind::FsReadToString(path) => {
+                let pv = self.eval_expr(path, env)?;
+                let p = match pv {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(EvalFlow::Err(format!(
+                            "expected `str` path in `fs::read_to_string`, found `{}`",
+                            other
+                        )));
+                    }
+                };
+                match std::fs::read_to_string(&p) {
+                    Ok(content) => Ok(Value::ResOk(Box::new(Value::Str(content)))),
+                    Err(e) => Ok(Value::ResErr(Box::new(Value::Str(e.to_string())))),
+                }
+            }
+            ExprKind::FsWrite { path, content } => {
+                let pv = self.eval_expr(path, env)?;
+                let cv = self.eval_expr(content, env)?;
+                let (p, c) = match (pv, cv) {
+                    (Value::Str(p), Value::Str(c)) => (p, c),
+                    _ => {
+                        return Err(EvalFlow::Err(
+                            "expected `str` path and content in `fs::write`".to_string(),
+                        ));
+                    }
+                };
+                match std::fs::write(&p, &c) {
+                    Ok(()) => Ok(Value::ResOk(Box::new(Value::Unit))),
+                    Err(e) => Ok(Value::ResErr(Box::new(Value::Str(e.to_string())))),
+                }
+            }
+            ExprKind::EnvArgs => {
+                let args: Vec<Value> = std::env::args().map(Value::Str).collect();
+                Ok(Value::Array(args))
+            }
+            ExprKind::ProcessExit(code) => {
+                let cv = self.eval_expr(code, env)?;
+                let c = expect_int(&cv, "`process::exit`")?;
+                Err(EvalFlow::Exit(c as i32))
+            }
             ExprKind::StringNew => Ok(Value::Str(String::new())),
             ExprKind::StringFrom(inner) => match self.eval_expr(inner, env)? {
                 Value::Str(s) => Ok(Value::Str(s)),
@@ -777,51 +619,467 @@ impl<'a> Interpreter<'a> {
                     fields,
                 })
             }
-            ExprKind::Match { scrutinee, arms } => {
-                let val = self.eval_expr(scrutinee, env)?;
-                for arm in arms {
-                    match &arm.pattern {
-                        Pattern::Wildcard => {
-                            return self.eval_expr(&arm.body, env);
+            _ => unreachable!("handled in eval_expr"),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_call(&self, callee: &str, args: &[Expr], env: &mut Env) -> Result<Value, EvalFlow> {
+        if callee == "println" {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(self.eval_expr(a, env)?);
+            }
+            if vals.is_empty() {
+                println!();
+            } else {
+                let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                println!("{}", rendered.join(" "));
+            }
+            return Ok(Value::Unit);
+        }
+        if callee == "eprintln" {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(self.eval_expr(a, env)?);
+            }
+            if vals.is_empty() {
+                eprintln!();
+            } else {
+                let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                eprintln!("{}", rendered.join(" "));
+            }
+            return Ok(Value::Unit);
+        }
+        if callee == "panic" {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(self.eval_expr(a, env)?);
+            }
+            let msg = if vals.is_empty() {
+                "panic".to_string()
+            } else {
+                let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                format!("panic: {}", rendered.join(" "))
+            };
+            return Err(EvalFlow::Err(msg));
+        }
+
+        let callee_fn = *self
+            .functions
+            .get(callee)
+            .ok_or_else(|| EvalFlow::Err(format!("undefined function `{}`", callee)))?;
+
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut mut_targets: Vec<Option<String>> = Vec::with_capacity(args.len());
+
+        for (i, arg) in args.iter().enumerate() {
+            let is_mut_param = callee_fn
+                .params
+                .get(i)
+                .map(|p| matches!(p.ty, Type::MutRef(_)))
+                .unwrap_or(false);
+
+            let target_var = if is_mut_param {
+                match &arg.kind {
+                    ExprKind::Unary {
+                        op: UnaryOp::MutRef,
+                        expr: inner,
+                    } => match &inner.kind {
+                        ExprKind::Var(v) => Some(v.clone()),
+                        _ => None,
+                    },
+                    ExprKind::Var(v) => Some(v.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            arg_vals.push(self.eval_expr(arg, env)?);
+            mut_targets.push(target_var);
+        }
+
+        let ret = self
+            .call_fn(callee, &mut arg_vals)
+            .map_err(EvalFlow::Err)?;
+
+        for (target, updated_val) in mut_targets.into_iter().zip(arg_vals.into_iter()) {
+            if let Some(var_name) = target {
+                if let Some(slot) = env.get_mut(&var_name) {
+                    *slot = updated_val;
+                }
+            }
+        }
+
+        Ok(ret)
+    }
+
+    #[inline(never)]
+    fn eval_method_call(
+        &self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> Result<Value, EvalFlow> {
+        if (method == "push" || method == "alloc") && args.len() == 1 {
+            let val = self.eval_expr(&args[0], env)?;
+            let vname = match &receiver.kind {
+                ExprKind::Var(v) => v.clone(),
+                _ => {
+                    return Err(EvalFlow::Err(format!(
+                        "`{}` receiver must be a variable",
+                        method
+                    )));
+                }
+            };
+            let slot = env
+                .get_mut(&vname)
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+            match slot {
+                Value::Array(elems) => {
+                    let id = elems.len();
+                    elems.push(val);
+                    return if method == "alloc" {
+                        Ok(Value::Int(id as i128))
+                    } else {
+                        Ok(Value::Unit)
+                    };
+                }
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `{}`",
+                        other, method
+                    )));
+                }
+            }
+        }
+        if method == "insert" && args.len() == 2 {
+            let kv = self.eval_expr(&args[0], env)?;
+            let key = match kv {
+                Value::Str(s) => s,
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "expected `str` key in `insert`, found `{}`",
+                        other
+                    )));
+                }
+            };
+            let val = self.eval_expr(&args[1], env)?;
+            let vname = match &receiver.kind {
+                ExprKind::Var(v) => v.clone(),
+                _ => {
+                    return Err(EvalFlow::Err(
+                        "`insert` receiver must be a variable".to_string(),
+                    ));
+                }
+            };
+            let slot = env
+                .get_mut(&vname)
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+            match slot {
+                Value::Map(m) => {
+                    m.insert(key, val);
+                    return Ok(Value::Unit);
+                }
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `insert`",
+                        other
+                    )));
+                }
+            }
+        }
+        if method == "pop" && args.is_empty() {
+            let vname = match &receiver.kind {
+                ExprKind::Var(v) => v.clone(),
+                _ => {
+                    return Err(EvalFlow::Err(
+                        "`pop` receiver must be a variable".to_string(),
+                    ));
+                }
+            };
+            let slot = env
+                .get_mut(&vname)
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+            match slot {
+                Value::Array(elems) => {
+                    return elems
+                        .pop()
+                        .ok_or_else(|| EvalFlow::Err("pop on empty Vec".to_string()));
+                }
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `pop`",
+                        other
+                    )));
+                }
+            }
+        }
+        if method == "push_byte" && args.len() == 1 {
+            let val = self.eval_expr(&args[0], env)?;
+            let b = expect_int(&val, "`push_byte`")?;
+            let vname = match &receiver.kind {
+                ExprKind::Var(v) => v.clone(),
+                _ => {
+                    return Err(EvalFlow::Err(
+                        "`push_byte` receiver must be a variable".to_string(),
+                    ));
+                }
+            };
+            let slot = env
+                .get_mut(&vname)
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+            match slot {
+                Value::Str(s) => {
+                    s.push((b as u8) as char);
+                    return Ok(Value::Unit);
+                }
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `push_byte`",
+                        other
+                    )));
+                }
+            }
+        }
+        if method == "push_str" && args.len() == 1 {
+            let val = self.eval_expr(&args[0], env)?;
+            let add = match val {
+                Value::Str(s) => s,
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "expected `str` in `push_str`, found `{}`",
+                        other
+                    )));
+                }
+            };
+            let vname = match &receiver.kind {
+                ExprKind::Var(v) => v.clone(),
+                _ => {
+                    return Err(EvalFlow::Err(
+                        "`push_str` receiver must be a variable".to_string(),
+                    ));
+                }
+            };
+            let slot = env
+                .get_mut(&vname)
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+            match slot {
+                Value::Str(s) => {
+                    s.push_str(&add);
+                    return Ok(Value::Unit);
+                }
+                other => {
+                    return Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `push_str`",
+                        other
+                    )));
+                }
+            }
+        }
+        let recv = self.eval_expr(receiver, env)?;
+        match method {
+            "len" if args.is_empty() => match recv {
+                Value::Array(elems) => Ok(Value::Int(elems.len() as i128)),
+                Value::Map(m) => Ok(Value::Int(m.len() as i128)),
+                Value::Str(s) => Ok(Value::Int(s.len() as i128)),
+                other => Err(EvalFlow::Err(format!(
+                    "value `{}` has no method `len`",
+                    other
+                ))),
+            },
+            "is_empty" if args.is_empty() => match recv {
+                Value::Array(elems) => Ok(Value::Bool(elems.is_empty())),
+                Value::Map(m) => Ok(Value::Bool(m.is_empty())),
+                Value::Str(s) => Ok(Value::Bool(s.is_empty())),
+                other => Err(EvalFlow::Err(format!(
+                    "value `{}` has no method `is_empty`",
+                    other
+                ))),
+            },
+            "is_some" if args.is_empty() => Ok(Value::Bool(matches!(recv, Value::OptSome(_)))),
+            "is_none" if args.is_empty() => Ok(Value::Bool(matches!(recv, Value::OptNone))),
+            "is_ok" if args.is_empty() => Ok(Value::Bool(matches!(recv, Value::ResOk(_)))),
+            "is_err" if args.is_empty() => Ok(Value::Bool(matches!(recv, Value::ResErr(_)))),
+            "unwrap" if args.is_empty() => match recv {
+                Value::OptSome(v) | Value::ResOk(v) => Ok(*v),
+                other => Err(EvalFlow::Err(format!("unwrap failed on `{}`", other))),
+            },
+            "unwrap_err" if args.is_empty() => match recv {
+                Value::ResErr(e) => Ok(*e),
+                other => Err(EvalFlow::Err(format!("unwrap_err failed on `{}`", other))),
+            },
+            "contains" if args.len() == 1 => {
+                let kv = self.eval_expr(&args[0], env)?;
+                let key = match kv {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(EvalFlow::Err(format!(
+                            "expected `str` key in `contains`, found `{}`",
+                            other
+                        )));
+                    }
+                };
+                match recv {
+                    Value::Map(m) => Ok(Value::Bool(m.contains_key(&key))),
+                    other => Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `contains`",
+                        other
+                    ))),
+                }
+            }
+            "get" if args.len() == 1 => {
+                let arg = self.eval_expr(&args[0], env)?;
+                match recv {
+                    Value::Array(elems) => {
+                        let idx = expect_int(&arg, "`get` index")?;
+                        if idx < 0 || (idx as usize) >= elems.len() {
+                            return Err(EvalFlow::Err(format!(
+                                "arena index out of bounds: {} for length {}",
+                                idx,
+                                elems.len()
+                            )));
                         }
-                        Pattern::BoolLit(b) => {
-                            if matches!(val, Value::Bool(vb) if vb == *b) {
-                                return self.eval_expr(&arm.body, env);
+                        Ok(elems[idx as usize].clone())
+                    }
+                    Value::Map(m) => {
+                        let key = match arg {
+                            Value::Str(s) => s,
+                            other => {
+                                return Err(EvalFlow::Err(format!(
+                                    "expected `str` key in `get`, found `{}`",
+                                    other
+                                )));
                             }
+                        };
+                        match m.get(&key) {
+                            Some(v) => Ok(Value::OptSome(Box::new(v.clone()))),
+                            None => Ok(Value::OptNone),
                         }
-                        Pattern::IntLit(n) => {
-                            if matches!(val, Value::Int(vi) if vi == *n) {
-                                return self.eval_expr(&arm.body, env);
-                            }
+                    }
+                    other => Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `get`",
+                        other
+                    ))),
+                }
+            }
+            "as_str" if args.is_empty() => match recv {
+                Value::Str(s) => Ok(Value::Str(s)),
+                other => Err(EvalFlow::Err(format!(
+                    "value `{}` has no method `as_str`",
+                    other
+                ))),
+            },
+            "byte_at" if args.len() == 1 => {
+                let idx_val = self.eval_expr(&args[0], env)?;
+                let idx = expect_int(&idx_val, "`byte_at` index")?;
+                match recv {
+                    Value::Str(s) => {
+                        let bytes = s.as_bytes();
+                        if idx < 0 || (idx as usize) >= bytes.len() {
+                            return Err(EvalFlow::Err(format!(
+                                "byte index out of bounds: {} for length {}",
+                                idx,
+                                bytes.len()
+                            )));
                         }
-                        Pattern::EnumVariant {
-                            enum_name,
-                            variant,
-                            bindings,
-                        } => {
-                            if let Value::Enum {
-                                enum_name: ven,
-                                variant: vv,
-                                fields,
-                            } = &val
-                            {
-                                if ven == enum_name && vv == variant {
-                                    env.push_scope();
-                                    for (bname, fv) in bindings.iter().zip(fields.iter()) {
-                                        env.define(bname.clone(), fv.clone());
-                                    }
-                                    let res = self.eval_expr(&arm.body, env);
-                                    env.pop_scope();
-                                    return res;
-                                }
+                        Ok(Value::Int(bytes[idx as usize] as i128))
+                    }
+                    other => Err(EvalFlow::Err(format!(
+                        "value `{}` has no method `byte_at`",
+                        other
+                    ))),
+                }
+            }
+            _ => Err(EvalFlow::Err(format!(
+                "unknown method `{}` on `{}`",
+                method, recv
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_match(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &mut Env,
+    ) -> Result<Value, EvalFlow> {
+        let val = self.eval_expr(scrutinee, env)?;
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Wildcard => {
+                    return self.eval_expr(&arm.body, env);
+                }
+                Pattern::BoolLit(b) => {
+                    if matches!(val, Value::Bool(vb) if vb == *b) {
+                        return self.eval_expr(&arm.body, env);
+                    }
+                }
+                Pattern::IntLit(n) => {
+                    if matches!(val, Value::Int(vi) if vi == *n) {
+                        return self.eval_expr(&arm.body, env);
+                    }
+                }
+                Pattern::OptSome(bname) => {
+                    if let Value::OptSome(inner) = &val {
+                        env.push_scope();
+                        env.define(bname.clone(), (**inner).clone());
+                        let res = self.eval_expr(&arm.body, env);
+                        env.pop_scope();
+                        return res;
+                    }
+                }
+                Pattern::OptNone => {
+                    if matches!(val, Value::OptNone) {
+                        return self.eval_expr(&arm.body, env);
+                    }
+                }
+                Pattern::ResOk(bname) => {
+                    if let Value::ResOk(inner) = &val {
+                        env.push_scope();
+                        env.define(bname.clone(), (**inner).clone());
+                        let res = self.eval_expr(&arm.body, env);
+                        env.pop_scope();
+                        return res;
+                    }
+                }
+                Pattern::ResErr(bname) => {
+                    if let Value::ResErr(inner) = &val {
+                        env.push_scope();
+                        env.define(bname.clone(), (**inner).clone());
+                        let res = self.eval_expr(&arm.body, env);
+                        env.pop_scope();
+                        return res;
+                    }
+                }
+                Pattern::EnumVariant {
+                    enum_name,
+                    variant,
+                    bindings,
+                } => {
+                    if let Value::Enum {
+                        enum_name: ven,
+                        variant: vv,
+                        fields,
+                    } = &val
+                    {
+                        if ven == enum_name && vv == variant {
+                            env.push_scope();
+                            for (bname, fv) in bindings.iter().zip(fields.iter()) {
+                                env.define(bname.clone(), fv.clone());
                             }
+                            let res = self.eval_expr(&arm.body, env);
+                            env.pop_scope();
+                            return res;
                         }
                     }
                 }
-                Err(EvalFlow::Err(format!("non-exhaustive match on `{}`", val)))
             }
-            ExprKind::Block(b) => self.eval_block(b, env),
         }
+        Err(EvalFlow::Err(format!("non-exhaustive match on `{}`", val)))
     }
 }
 

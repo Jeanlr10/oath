@@ -181,7 +181,16 @@ fn collect_callees_expr(expr: &Expr, out: &mut HashSet<String>) {
         ExprKind::Unary { expr, .. }
         | ExprKind::Old(expr)
         | ExprKind::StringFrom(expr)
+        | ExprKind::OptSome(expr)
+        | ExprKind::ResOk(expr)
+        | ExprKind::ResErr(expr)
+        | ExprKind::FsReadToString(expr)
+        | ExprKind::ProcessExit(expr)
         | ExprKind::Cast { expr, .. } => collect_callees_expr(expr, out),
+        ExprKind::FsWrite { path, content } => {
+            collect_callees_expr(path, out);
+            collect_callees_expr(content, out);
+        }
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_callees_expr(lhs, out);
             collect_callees_expr(rhs, out);
@@ -295,8 +304,19 @@ impl<'a> Checker<'a> {
                     ));
                 }
             }
-            Type::Ref(t) | Type::MutRef(t) | Type::Slice(t) | Type::Array(t, _) | Type::Vec(t) => {
+            Type::Ref(t)
+            | Type::MutRef(t)
+            | Type::Slice(t)
+            | Type::Array(t, _)
+            | Type::Vec(t)
+            | Type::Option(t)
+            | Type::Arena(t)
+            | Type::Map(t) => {
                 self.validate_type(t, span);
+            }
+            Type::Result(t, e) => {
+                self.validate_type(t, span);
+                self.validate_type(e, span);
             }
             _ => {}
         }
@@ -1122,6 +1142,13 @@ impl<'a> Checker<'a> {
                     }
                     return Type::Unit;
                 }
+                if callee == "eprintln" {
+                    effects.insert(Effect::IoStderr);
+                    for a in args {
+                        self.check_expr(a, env, None, ctx, ret_ty, effects);
+                    }
+                    return Type::Unit;
+                }
                 if callee == "panic" {
                     effects.insert(Effect::Panic);
                     for a in args {
@@ -1252,7 +1279,13 @@ impl<'a> Checker<'a> {
                 };
                 if method == "len" && args.is_empty() {
                     match rty.strip_ref() {
-                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) | Type::Str | Type::String => Type::Usize,
+                        Type::Array(_, _)
+                        | Type::Slice(_)
+                        | Type::Vec(_)
+                        | Type::Arena(_)
+                        | Type::Map(_)
+                        | Type::Str
+                        | Type::String => Type::Usize,
                         other => {
                             self.diags.push(Diagnostic::new(
                                 DiagKind::TypeError,
@@ -1264,7 +1297,13 @@ impl<'a> Checker<'a> {
                     }
                 } else if method == "is_empty" && args.is_empty() {
                     match rty.strip_ref() {
-                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) | Type::Str | Type::String => Type::Bool,
+                        Type::Array(_, _)
+                        | Type::Slice(_)
+                        | Type::Vec(_)
+                        | Type::Arena(_)
+                        | Type::Map(_)
+                        | Type::Str
+                        | Type::String => Type::Bool,
                         other => {
                             self.diags.push(Diagnostic::new(
                                 DiagKind::TypeError,
@@ -1272,6 +1311,231 @@ impl<'a> Checker<'a> {
                                 format!("type `{}` has no method `is_empty`", other),
                             ));
                             Type::Bool
+                        }
+                    }
+                } else if (method == "is_some" || method == "is_none") && args.is_empty() {
+                    match rty.strip_ref() {
+                        Type::Option(_) => Type::Bool,
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `{}`", other, method),
+                            ));
+                            Type::Bool
+                        }
+                    }
+                } else if (method == "is_ok" || method == "is_err") && args.is_empty() {
+                    match rty.strip_ref() {
+                        Type::Result(_, _) => Type::Bool,
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `{}`", other, method),
+                            ));
+                            Type::Bool
+                        }
+                    }
+                } else if method == "unwrap" && args.is_empty() {
+                    match rty.strip_ref() {
+                        Type::Option(t) => (**t).clone(),
+                        Type::Result(ok_t, _) => (**ok_t).clone(),
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `unwrap`", other),
+                            ));
+                            Type::Unit
+                        }
+                    }
+                } else if method == "unwrap_err" && args.is_empty() {
+                    match rty.strip_ref() {
+                        Type::Result(_, err_t) => (**err_t).clone(),
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `unwrap_err`", other),
+                            ));
+                            Type::Unit
+                        }
+                    }
+                } else if method == "alloc" && args.len() == 1 {
+                    if ctx != ExprContext::Body {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            "cannot call `alloc` inside a specification clause",
+                        ));
+                        return Type::Usize;
+                    }
+                    let elem_ty = match rty.strip_ref() {
+                        Type::Arena(elem) => (**elem).clone(),
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `alloc`", other),
+                            ));
+                            return Type::Usize;
+                        }
+                    };
+                    if let Some(ref v) = recv_var {
+                        if let Some(info) = env.get_mut(v) {
+                            if !info.mutable {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::BorrowError,
+                                    receiver.span,
+                                    format!("cannot call `alloc` on immutable variable `{}`", v),
+                                ));
+                            }
+                            info.was_mutated = true;
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::BorrowError,
+                            receiver.span,
+                            "`alloc` must be called on a mutable variable",
+                        ));
+                    }
+                    let val_ty = self.check_expr(&args[0], env, Some(&elem_ty), ctx, ret_ty, effects);
+                    if val_ty != elem_ty {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!(
+                                "argument to `alloc`: expected `{}`, found `{}`",
+                                elem_ty, val_ty
+                            ),
+                        ));
+                    }
+                    effects.insert(Effect::Alloc);
+                    Type::Usize
+                } else if method == "insert" && args.len() == 2 {
+                    if ctx != ExprContext::Body {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            "cannot call `insert` inside a specification clause",
+                        ));
+                        return Type::Unit;
+                    }
+                    let val_t = match rty.strip_ref() {
+                        Type::Map(v) => (**v).clone(),
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `insert`", other),
+                            ));
+                            return Type::Unit;
+                        }
+                    };
+                    if let Some(ref v) = recv_var {
+                        if let Some(info) = env.get_mut(v) {
+                            if !info.mutable {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::BorrowError,
+                                    receiver.span,
+                                    format!("cannot call `insert` on immutable variable `{}`", v),
+                                ));
+                            }
+                            info.was_mutated = true;
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::BorrowError,
+                            receiver.span,
+                            "`insert` must be called on a mutable variable",
+                        ));
+                    }
+                    let kt = self.check_expr(&args[0], env, Some(&Type::Str), ctx, ret_ty, effects);
+                    if !matches!(kt.strip_ref(), Type::Str | Type::String) {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!("`insert` key must be `str` or `String`, found `{}`", kt),
+                        ));
+                    }
+                    let vt = self.check_expr(&args[1], env, Some(&val_t), ctx, ret_ty, effects);
+                    if vt != val_t {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[1].span,
+                            format!("`insert` value: expected `{}`, found `{}`", val_t, vt),
+                        ));
+                    }
+                    effects.insert(Effect::Alloc);
+                    Type::Unit
+                } else if method == "contains" && args.len() == 1 {
+                    match rty.strip_ref() {
+                        Type::Map(_) => {}
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `contains`", other),
+                            ));
+                        }
+                    }
+                    let kt = self.check_expr(&args[0], env, Some(&Type::Str), ctx, ret_ty, effects);
+                    if !matches!(kt.strip_ref(), Type::Str | Type::String) {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!("`contains` key must be `str` or `String`, found `{}`", kt),
+                        ));
+                    }
+                    Type::Bool
+                } else if method == "get" && args.len() == 1 {
+                    match rty.strip_ref() {
+                        Type::Arena(elem) => {
+                            let elem_c = (**elem).clone();
+                            let it = self.check_expr(
+                                &args[0],
+                                env,
+                                Some(&Type::Usize),
+                                ctx,
+                                ret_ty,
+                                effects,
+                            );
+                            if !it.is_int() {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    args[0].span,
+                                    format!("arena `get` index must be an integer, found `{}`", it),
+                                ));
+                            }
+                            elem_c
+                        }
+                        Type::Map(val_t) => {
+                            let vc = val_t.clone();
+                            let kt = self.check_expr(
+                                &args[0],
+                                env,
+                                Some(&Type::Str),
+                                ctx,
+                                ret_ty,
+                                effects,
+                            );
+                            if !matches!(kt.strip_ref(), Type::Str | Type::String) {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    args[0].span,
+                                    format!("map `get` key must be `str` or `String`, found `{}`", kt),
+                                ));
+                            }
+                            Type::Option(vc)
+                        }
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `get`", other),
+                            ));
+                            Type::Unit
                         }
                     }
                 } else if method == "byte_at" && args.len() == 1 {
@@ -1628,6 +1892,142 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::StringNew => Type::String,
+            ExprKind::OptSome(inner) => {
+                let exp_inner = match expected {
+                    Some(Type::Option(t)) => Some(t.as_ref()),
+                    _ => None,
+                };
+                let t = self.check_expr(inner, env, exp_inner, ctx, ret_ty, effects);
+                Type::Option(Box::new(t))
+            }
+            ExprKind::OptNone => {
+                if let Some(Type::Option(t)) = expected {
+                    Type::Option(t.clone())
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`None` requires an explicit `Option<T>` type annotation",
+                    ));
+                    Type::Option(Box::new(Type::Unit))
+                }
+            }
+            ExprKind::ResOk(inner) => {
+                if let Some(Type::Result(ok_t, err_t)) = expected {
+                    let it = self.check_expr(inner, env, Some(ok_t), ctx, ret_ty, effects);
+                    if &it != ok_t.as_ref() {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            inner.span,
+                            format!("`Ok(...)` expected `{}`, found `{}`", ok_t, it),
+                        ));
+                    }
+                    Type::Result(ok_t.clone(), err_t.clone())
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`Ok(...)` requires an explicit `Result<T, E>` type annotation",
+                    ));
+                    let it = self.check_expr(inner, env, None, ctx, ret_ty, effects);
+                    Type::Result(Box::new(it), Box::new(Type::String))
+                }
+            }
+            ExprKind::ResErr(inner) => {
+                if let Some(Type::Result(ok_t, err_t)) = expected {
+                    let it = self.check_expr(inner, env, Some(err_t), ctx, ret_ty, effects);
+                    if &it != err_t.as_ref() {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            inner.span,
+                            format!("`Err(...)` expected `{}`, found `{}`", err_t, it),
+                        ));
+                    }
+                    Type::Result(ok_t.clone(), err_t.clone())
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`Err(...)` requires an explicit `Result<T, E>` type annotation",
+                    ));
+                    let it = self.check_expr(inner, env, None, ctx, ret_ty, effects);
+                    Type::Result(Box::new(Type::Unit), Box::new(it))
+                }
+            }
+            ExprKind::ArenaNew => {
+                if let Some(Type::Arena(elem)) = expected {
+                    Type::Arena(elem.clone())
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`Arena::new()` requires an explicit `Arena<T>` type annotation",
+                    ));
+                    Type::Arena(Box::new(Type::Unit))
+                }
+            }
+            ExprKind::MapNew => {
+                if let Some(Type::Map(val_t)) = expected {
+                    Type::Map(val_t.clone())
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`Map::new()` requires an explicit `Map<V>` type annotation",
+                    ));
+                    Type::Map(Box::new(Type::Unit))
+                }
+            }
+            ExprKind::FsReadToString(path) => {
+                let pt = self.check_expr(path, env, Some(&Type::Str), ctx, ret_ty, effects);
+                if !matches!(pt.strip_ref(), Type::Str | Type::String) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        path.span,
+                        format!("`fs::read_to_string` expects `str` or `String`, found `{}`", pt),
+                    ));
+                }
+                effects.insert(Effect::IoFs);
+                effects.insert(Effect::Alloc);
+                Type::Result(Box::new(Type::String), Box::new(Type::String))
+            }
+            ExprKind::FsWrite { path, content } => {
+                let pt = self.check_expr(path, env, Some(&Type::Str), ctx, ret_ty, effects);
+                if !matches!(pt.strip_ref(), Type::Str | Type::String) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        path.span,
+                        format!("`fs::write` path expects `str` or `String`, found `{}`", pt),
+                    ));
+                }
+                let ct = self.check_expr(content, env, Some(&Type::Str), ctx, ret_ty, effects);
+                if !matches!(ct.strip_ref(), Type::Str | Type::String) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        content.span,
+                        format!("`fs::write` content expects `str` or `String`, found `{}`", ct),
+                    ));
+                }
+                effects.insert(Effect::IoFs);
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+            }
+            ExprKind::EnvArgs => {
+                effects.insert(Effect::Env);
+                effects.insert(Effect::Alloc);
+                Type::Vec(Box::new(Type::String))
+            }
+            ExprKind::ProcessExit(code) => {
+                let ct = self.check_expr(code, env, Some(&Type::I32), ctx, ret_ty, effects);
+                if ct != Type::I32 {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        code.span,
+                        format!("`process::exit` expects `i32`, found `{}`", ct),
+                    ));
+                }
+                effects.insert(Effect::Exit);
+                Type::Unit
+            }
             ExprKind::StringFrom(inner) => {
                 let it = self.check_expr(inner, env, Some(&Type::Str), ctx, ret_ty, effects);
                 if !matches!(it.strip_ref(), Type::Str) {
@@ -1732,6 +2132,10 @@ impl<'a> Checker<'a> {
                 let mut has_wildcard = false;
                 let mut covered_variants: HashSet<String> = HashSet::new();
                 let mut covered_bools: HashSet<bool> = HashSet::new();
+                let mut covered_some = false;
+                let mut covered_none = false;
+                let mut covered_ok = false;
+                let mut covered_err = false;
 
                 for arm in arms {
                     let mut arm_env = env.clone();
@@ -1755,6 +2159,80 @@ impl<'a> Checker<'a> {
                                     DiagKind::TypeError,
                                     arm.span,
                                     format!("integer pattern does not match `{}`", sty),
+                                ));
+                            }
+                        }
+                        Pattern::OptSome(bname) => {
+                            if let Type::Option(inner) = &sty {
+                                arm_env.insert(
+                                    bname.clone(),
+                                    VarInfo {
+                                        ty: (**inner).clone(),
+                                        mutable: false,
+                                        moved: false,
+                                        is_mut_param: false,
+                                        was_mutated: false,
+                                    },
+                                );
+                                covered_some = true;
+                            } else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("`Some` pattern does not match `{}`", sty),
+                                ));
+                            }
+                        }
+                        Pattern::OptNone => {
+                            if matches!(sty, Type::Option(_)) {
+                                covered_none = true;
+                            } else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("`None` pattern does not match `{}`", sty),
+                                ));
+                            }
+                        }
+                        Pattern::ResOk(bname) => {
+                            if let Type::Result(ok_t, _) = &sty {
+                                arm_env.insert(
+                                    bname.clone(),
+                                    VarInfo {
+                                        ty: (**ok_t).clone(),
+                                        mutable: false,
+                                        moved: false,
+                                        is_mut_param: false,
+                                        was_mutated: false,
+                                    },
+                                );
+                                covered_ok = true;
+                            } else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("`Ok` pattern does not match `{}`", sty),
+                                ));
+                            }
+                        }
+                        Pattern::ResErr(bname) => {
+                            if let Type::Result(_, err_t) = &sty {
+                                arm_env.insert(
+                                    bname.clone(),
+                                    VarInfo {
+                                        ty: (**err_t).clone(),
+                                        mutable: false,
+                                        moved: false,
+                                        is_mut_param: false,
+                                        was_mutated: false,
+                                    },
+                                );
+                                covered_err = true;
+                            } else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("`Err` pattern does not match `{}`", sty),
                                 ));
                             }
                         }
@@ -1882,6 +2360,24 @@ impl<'a> Checker<'a> {
                                     DiagKind::TypeError,
                                     expr.span,
                                     "non-exhaustive `match` on `bool` (must cover `true` and `false` or `_`)",
+                                ));
+                            }
+                        }
+                        Type::Option(_) => {
+                            if !covered_some || !covered_none {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    expr.span,
+                                    "non-exhaustive `match` on `Option` (must cover `Some` and `None` or `_`)",
+                                ));
+                            }
+                        }
+                        Type::Result(_, _) => {
+                            if !covered_ok || !covered_err {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    expr.span,
+                                    "non-exhaustive `match` on `Result` (must cover `Ok` and `Err` or `_`)",
                                 ));
                             }
                         }

@@ -1,5 +1,5 @@
 use crate::ast::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 pub fn emit_rust(prog: &Program) -> String {
@@ -8,6 +8,7 @@ pub fn emit_rust(prog: &Program) -> String {
         indent: 0,
         mut_ref_params: HashSet::new(),
         ref_params: HashSet::new(),
+        var_types: HashMap::new(),
     };
     emitter.emit_program(prog);
     emitter.out
@@ -18,6 +19,7 @@ struct RustEmitter {
     indent: usize,
     mut_ref_params: HashSet<String>,
     ref_params: HashSet<String>,
+    var_types: HashMap<String, Type>,
 }
 
 impl RustEmitter {
@@ -113,7 +115,9 @@ impl RustEmitter {
 
         self.mut_ref_params.clear();
         self.ref_params.clear();
+        self.var_types.clear();
         for p in &f.params {
+            self.var_types.insert(p.name.clone(), p.ty.clone());
             match &p.ty {
                 Type::MutRef(_) => {
                     self.mut_ref_params.insert(p.name.clone());
@@ -192,7 +196,14 @@ impl RustEmitter {
                 }
                 self.out.push_str(name);
                 if let Some(t) = ty {
+                    self.var_types.insert(name.clone(), t.clone());
                     let _ = write!(self.out, ": {}", emit_type(t));
+                } else if matches!(init.kind, ExprKind::ArenaNew) {
+                    self.var_types
+                        .insert(name.clone(), Type::Arena(Box::new(Type::Unit)));
+                } else if matches!(init.kind, ExprKind::MapNew) {
+                    self.var_types
+                        .insert(name.clone(), Type::Map(Box::new(Type::Unit)));
                 }
                 self.out.push_str(" = ");
                 self.emit_expr(init);
@@ -397,6 +408,20 @@ impl RustEmitter {
                     }
                     return;
                 }
+                if callee == "eprintln" {
+                    if args.is_empty() {
+                        self.out.push_str("eprintln!()");
+                    } else {
+                        let fmt_str = vec!["{}"; args.len()].join(" ");
+                        let _ = write!(self.out, "eprintln!(\"{}\"", fmt_str);
+                        for arg in args {
+                            self.out.push_str(", ");
+                            self.emit_expr(arg);
+                        }
+                        self.out.push(')');
+                    }
+                    return;
+                }
                 if callee == "panic" {
                     if args.is_empty() {
                         self.out.push_str("panic!()");
@@ -426,6 +451,63 @@ impl RustEmitter {
                 method,
                 args,
             } => {
+                if method == "alloc" && args.len() == 1 {
+                    self.out.push_str("{ let __oath_id = ");
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".len(); ");
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".push(");
+                    self.emit_expr(&args[0]);
+                    self.out.push_str("); __oath_id }");
+                    return;
+                }
+                if method == "get" && args.len() == 1 {
+                    let is_arena = match &receiver.kind {
+                        ExprKind::Var(v) => matches!(
+                            self.var_types.get(v).map(|t| t.strip_ref()),
+                            Some(Type::Arena(_))
+                        ),
+                        _ => false,
+                    };
+                    if is_arena {
+                        self.emit_subexpr(receiver);
+                        self.out.push('[');
+                        self.emit_index_expr(&args[0]);
+                        self.out.push_str("].clone()");
+                    } else {
+                        self.emit_subexpr(receiver);
+                        self.out.push_str(".get(");
+                        self.emit_expr(&args[0]);
+                        self.out.push_str(").cloned()");
+                    }
+                    return;
+                }
+                if method == "insert" && args.len() == 2 {
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".insert((");
+                    self.emit_expr(&args[0]);
+                    self.out.push_str(").to_string(), ");
+                    self.emit_expr(&args[1]);
+                    self.out.push(')');
+                    return;
+                }
+                if method == "contains" && args.len() == 1 {
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".contains_key(");
+                    self.emit_expr(&args[0]);
+                    self.out.push(')');
+                    return;
+                }
+                if method == "unwrap" && args.is_empty() {
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".expect(\"statically proved Some/Ok by oathc\")");
+                    return;
+                }
+                if method == "unwrap_err" && args.is_empty() {
+                    self.emit_subexpr(receiver);
+                    self.out.push_str(".expect_err(\"statically proved Err by oathc\")");
+                    return;
+                }
                 self.emit_subexpr(receiver);
                 if method == "pop" && args.is_empty() {
                     self.out
@@ -491,6 +573,44 @@ impl RustEmitter {
                 self.emit_expr(inner);
                 self.out.push(')');
             }
+            ExprKind::OptSome(inner) => {
+                self.out.push_str("Some(");
+                self.emit_expr(inner);
+                self.out.push(')');
+            }
+            ExprKind::OptNone => self.out.push_str("None"),
+            ExprKind::ResOk(inner) => {
+                self.out.push_str("Ok(");
+                self.emit_expr(inner);
+                self.out.push(')');
+            }
+            ExprKind::ResErr(inner) => {
+                self.out.push_str("Err(");
+                self.emit_expr(inner);
+                self.out.push(')');
+            }
+            ExprKind::ArenaNew => self.out.push_str("Vec::new()"),
+            ExprKind::MapNew => self.out.push_str("std::collections::BTreeMap::new()"),
+            ExprKind::FsReadToString(path) => {
+                self.out.push_str("std::fs::read_to_string(");
+                self.emit_expr(path);
+                self.out.push_str(").map_err(|e| e.to_string())");
+            }
+            ExprKind::FsWrite { path, content } => {
+                self.out.push_str("std::fs::write(");
+                self.emit_expr(path);
+                self.out.push_str(", ");
+                self.emit_expr(content);
+                self.out.push_str(").map_err(|e| e.to_string())");
+            }
+            ExprKind::EnvArgs => {
+                self.out.push_str("std::env::args().collect::<Vec<String>>()");
+            }
+            ExprKind::ProcessExit(code) => {
+                self.out.push_str("std::process::exit(");
+                self.emit_expr(code);
+                self.out.push(')');
+            }
             ExprKind::Cast { expr: inner, ty } => {
                 self.out.push('(');
                 self.emit_expr(inner);
@@ -527,6 +647,16 @@ impl RustEmitter {
                         }
                         Pattern::BoolLit(b) => {
                             let _ = write!(self.out, "{}", b);
+                        }
+                        Pattern::OptSome(b) => {
+                            let _ = write!(self.out, "Some({})", b);
+                        }
+                        Pattern::OptNone => self.out.push_str("None"),
+                        Pattern::ResOk(b) => {
+                            let _ = write!(self.out, "Ok({})", b);
+                        }
+                        Pattern::ResErr(b) => {
+                            let _ = write!(self.out, "Err({})", b);
                         }
                         Pattern::EnumVariant {
                             enum_name,
@@ -583,6 +713,10 @@ fn emit_type(ty: &Type) -> String {
         Type::Slice(t) => format!("&[{}]", emit_type(t)),
         Type::Array(t, n) => format!("[{}; {}]", emit_type(t), n),
         Type::Vec(t) => format!("Vec<{}>", emit_type(t)),
+        Type::Option(t) => format!("Option<{}>", emit_type(t)),
+        Type::Result(t, e) => format!("Result<{}, {}>", emit_type(t), emit_type(e)),
+        Type::Arena(t) => format!("Vec<{}>", emit_type(t)),
+        Type::Map(v) => format!("std::collections::BTreeMap<String, {}>", emit_type(v)),
         Type::Struct(s) => s.clone(),
         Type::Enum(e) => e.clone(),
     }
@@ -594,6 +728,7 @@ fn format_expr_inline(expr: &Expr) -> String {
         indent: 0,
         mut_ref_params: HashSet::new(),
         ref_params: HashSet::new(),
+        var_types: HashMap::new(),
     };
     e.emit_expr(expr);
     e.out.replace('\n', " ")

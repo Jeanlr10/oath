@@ -347,7 +347,7 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            Type::Slice(_) | Type::Vec(_) | Type::Str | Type::String => {
+            Type::Slice(_) | Type::Vec(_) | Type::Arena(_) | Type::Map(_) | Type::Str | Type::String => {
                 let len_k = format!("{}#len", name);
                 let lsym = if is_fresh {
                     self.fresh_var(&len_k)
@@ -357,6 +357,55 @@ impl<'a> FnVerifier<'a> {
                 let lt = Term::Var(lsym);
                 state.env.insert(len_k, lt.clone());
                 add_type_bounds(&lt, &Type::Usize, &mut state.assumptions);
+            }
+            Type::Option(inner) => {
+                let tag_k = format!("{}#tag", name);
+                let tsym = if is_fresh { self.fresh_var(&tag_k) } else { tag_k.clone() };
+                let tag_t = Term::Var(tsym);
+                state.env.insert(tag_k, tag_t.clone());
+                state.assumptions.push(Formula::Cmp(CmpOp::Ge, tag_t.clone(), Term::Const(0)));
+                state.assumptions.push(Formula::Cmp(CmpOp::Le, tag_t, Term::Const(1)));
+                let p0_k = format!("{}#p0", name);
+                let p0sym = if is_fresh { self.fresh_var(&p0_k) } else { p0_k.clone() };
+                let p0_t = Term::Var(p0sym.clone());
+                state.env.insert(p0_k.clone(), p0_t.clone());
+                add_type_bounds(&p0_t, inner.strip_ref(), &mut state.assumptions);
+                if matches!(inner.strip_ref(), Type::Str | Type::String | Type::Vec(_)) {
+                    let lk = format!("{}#len", p0sym);
+                    let lt = Term::Var(lk.clone());
+                    state.env.insert(lk, lt.clone());
+                    add_type_bounds(&lt, &Type::Usize, &mut state.assumptions);
+                }
+            }
+            Type::Result(ok_t, err_t) => {
+                let tag_k = format!("{}#tag", name);
+                let tsym = if is_fresh { self.fresh_var(&tag_k) } else { tag_k.clone() };
+                let tag_t = Term::Var(tsym);
+                state.env.insert(tag_k, tag_t.clone());
+                state.assumptions.push(Formula::Cmp(CmpOp::Ge, tag_t.clone(), Term::Const(0)));
+                state.assumptions.push(Formula::Cmp(CmpOp::Le, tag_t, Term::Const(1)));
+                let p0_k = format!("{}#p0", name);
+                let p0sym = if is_fresh { self.fresh_var(&p0_k) } else { p0_k.clone() };
+                let p0_t = Term::Var(p0sym.clone());
+                state.env.insert(p0_k, p0_t.clone());
+                add_type_bounds(&p0_t, ok_t.strip_ref(), &mut state.assumptions);
+                if matches!(ok_t.strip_ref(), Type::Str | Type::String | Type::Vec(_)) {
+                    let lk = format!("{}#len", p0sym);
+                    let lt = Term::Var(lk.clone());
+                    state.env.insert(lk, lt.clone());
+                    add_type_bounds(&lt, &Type::Usize, &mut state.assumptions);
+                }
+                let p1_k = format!("{}#p1", name);
+                let p1sym = if is_fresh { self.fresh_var(&p1_k) } else { p1_k.clone() };
+                let p1_t = Term::Var(p1sym.clone());
+                state.env.insert(p1_k, p1_t.clone());
+                add_type_bounds(&p1_t, err_t.strip_ref(), &mut state.assumptions);
+                if matches!(err_t.strip_ref(), Type::Str | Type::String | Type::Vec(_)) {
+                    let lk = format!("{}#len", p1sym);
+                    let lt = Term::Var(lk.clone());
+                    state.env.insert(lk, lt.clone());
+                    add_type_bounds(&lt, &Type::Usize, &mut state.assumptions);
+                }
             }
             Type::Array(_, n) => {
                 let len_k = format!("{}#len", name);
@@ -465,6 +514,15 @@ impl<'a> FnVerifier<'a> {
                 if let Some(l) = state.env.get(&format!("{}#len", rvar)).cloned() {
                     post_env.insert("result#len".to_string(), l);
                 }
+                if let Some(t) = state.env.get(&format!("{}#tag", rvar)).cloned() {
+                    post_env.insert("result#tag".to_string(), t);
+                }
+                if let Some(p0) = state.env.get(&format!("{}#p0", rvar)).cloned() {
+                    post_env.insert("result#p0".to_string(), p0);
+                }
+                if let Some(p1) = state.env.get(&format!("{}#p1", rvar)).cloned() {
+                    post_env.insert("result#p1".to_string(), p1);
+                }
             }
         }
 
@@ -539,6 +597,14 @@ impl<'a> FnVerifier<'a> {
                         if src != name {
                             if let Some(l) = st.env.get(&format!("{}#len", src)).cloned() {
                                 st.env.insert(format!("{}#len", name), l);
+                            }
+                            if let Some(t) = st.env.get(&format!("{}#tag", src)).cloned() {
+                                st.env.insert(format!("{}#tag", name), t);
+                            }
+                            for i in 0..8 {
+                                if let Some(p) = st.env.get(&format!("{}#p{}", src, i)).cloned() {
+                                    st.env.insert(format!("{}#p{}", name, i), p);
+                                }
                             }
                             if let Type::Struct(sname) = inferred.strip_ref() {
                                 if let Some(sdef) = self.checked.structs.get(sname) {
@@ -873,8 +939,23 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            ExprKind::VecNew | ExprKind::StringNew => {
+            ExprKind::VecNew | ExprKind::StringNew | ExprKind::ArenaNew | ExprKind::MapNew => {
                 st.env.insert(format!("{}#len", name), Term::Const(0));
+            }
+            ExprKind::OptSome(inner) | ExprKind::ResOk(inner) => {
+                st.env.insert(format!("{}#tag", name), Term::Const(1));
+                if let Some(it) = self.eval_pure_term(inner, st) {
+                    st.env.insert(format!("{}#p0", name), it);
+                }
+            }
+            ExprKind::OptNone => {
+                st.env.insert(format!("{}#tag", name), Term::Const(0));
+            }
+            ExprKind::ResErr(inner) => {
+                st.env.insert(format!("{}#tag", name), Term::Const(0));
+                if let Some(it) = self.eval_pure_term(inner, st) {
+                    st.env.insert(format!("{}#p1", name), it);
+                }
             }
             ExprKind::StrLit(s) => {
                 st.env
@@ -1110,45 +1191,7 @@ impl<'a> FnVerifier<'a> {
                 cond,
                 then_block,
                 else_block,
-            } => {
-                // Verify any operations inside `cond` itself
-                let cond_states = self.verify_expr(cond, state, Some(&Type::Bool), entry_dec);
-                let mut out = Vec::new();
-                for (st, _) in cond_states {
-                    let cf = expr_to_formula(
-                        cond,
-                        &st.env,
-                        &st.old_env,
-                        None,
-                        &self.checked.structs,
-                    );
-                    // Then branch
-                    let mut then_st = st.clone();
-                    if let Some(ref f) = cf {
-                        then_st.assumptions.push(f.clone());
-                    }
-                    if self.solver.check_sat(&Formula::and(then_st.assumptions.clone())) != SatResult::Unsat {
-                        for (nst, val) in self.verify_block(then_block, vec![then_st], entry_dec) {
-                            out.push((nst, val.unwrap_or(Term::Const(0))));
-                        }
-                    }
-                    // Else branch
-                    let mut else_st = st;
-                    if let Some(ref f) = cf {
-                        else_st.assumptions.push(Formula::not(f.clone()));
-                    }
-                    if self.solver.check_sat(&Formula::and(else_st.assumptions.clone())) != SatResult::Unsat {
-                        if let Some(eb) = else_block {
-                            for (nst, val) in self.verify_block(eb, vec![else_st], entry_dec) {
-                                out.push((nst, val.unwrap_or(Term::Const(0))));
-                            }
-                        } else {
-                            out.push((else_st, Term::Const(0)));
-                        }
-                    }
-                }
-                out
-            }
+            } => self.verify_if(cond, then_block, else_block.as_ref(), state, entry_dec),
             ExprKind::Field { base, field } => {
                 if let ExprKind::Var(v) = &base.kind {
                     let fk = format!("{}.{}", v, field);
@@ -1169,168 +1212,7 @@ impl<'a> FnVerifier<'a> {
                 receiver,
                 method,
                 args,
-            } => {
-                if method == "len" {
-                    if let ExprKind::Var(v) = &receiver.kind {
-                        let lk = format!("{}#len", v);
-                        let t = state
-                            .env
-                            .get(&lk)
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(lk));
-                        return vec![(state, t)];
-                    }
-                } else if method == "is_empty" {
-                    let v = Term::Var(self.fresh_var("is_empty"));
-                    return vec![(state, v)];
-                } else if method == "as_str" && args.is_empty() {
-                    if let Some(v) = extract_root_var(receiver) {
-                        let t = state
-                            .env
-                            .get(&v)
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(v));
-                        return vec![(state, t)];
-                    }
-                } else if method == "byte_at" && args.len() == 1 {
-                    let recv_name = extract_root_var(receiver).unwrap_or_else(|| "str".to_string());
-                    let idx_evals = self.verify_expr(&args[0], state, Some(&Type::Usize), entry_dec);
-                    let mut out = Vec::new();
-                    for (mut st, idx_t) in idx_evals {
-                        let len_t = st
-                            .env
-                            .get(&format!("{}#len", recv_name))
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(format!("{}#len", recv_name)));
-                        self.prove_obligation(
-                            &st.assumptions,
-                            &Formula::and(vec![
-                                Formula::Cmp(CmpOp::Ge, idx_t.clone(), Term::Const(0)),
-                                Formula::Cmp(CmpOp::Lt, idx_t, len_t),
-                            ]),
-                            expr.span,
-                            format!("byte index out of bounds on `{}`", recv_name),
-                        );
-                        let bv = Term::Var(self.fresh_var("byte"));
-                        add_type_bounds(&bv, &Type::U8, &mut st.assumptions);
-                        out.push((st, bv));
-                    }
-                    return out;
-                } else if method == "push_byte" && args.len() == 1 {
-                    let recv_name = extract_root_var(receiver).unwrap_or_else(|| "String".to_string());
-                    let val_evals = self.verify_expr(&args[0], state, Some(&Type::U8), entry_dec);
-                    let mut out = Vec::new();
-                    for (mut st, _) in val_evals {
-                        let len_k = format!("{}#len", recv_name);
-                        let old_len = st
-                            .env
-                            .get(&len_k)
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(len_k.clone()));
-                        let new_len = Term::add(old_len, Term::Const(1));
-                        self.prove_obligation(
-                            &st.assumptions,
-                            &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
-                            expr.span,
-                            format!("`{}.push_byte(...)` may overflow `String` length (`usize::MAX`)", recv_name),
-                        );
-                        st.env.insert(len_k, new_len);
-                        out.push((st, Term::Const(0)));
-                    }
-                    return out;
-                } else if method == "push_str" && args.len() == 1 {
-                    let recv_name = extract_root_var(receiver).unwrap_or_else(|| "String".to_string());
-                    let val_evals = self.verify_expr(&args[0], state, Some(&Type::Str), entry_dec);
-                    let mut out = Vec::new();
-                    for (mut st, arg_t) in val_evals {
-                        let len_k = format!("{}#len", recv_name);
-                        let old_len = st
-                            .env
-                            .get(&len_k)
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(len_k.clone()));
-                        let add_len = if let ExprKind::StrLit(s) = &args[0].kind {
-                            Term::Const(s.len() as i128)
-                        } else if let Term::Var(ref src) = arg_t {
-                            st.env
-                                .get(&format!("{}#len", src))
-                                .cloned()
-                                .unwrap_or_else(|| Term::Var(format!("{}#len", src)))
-                        } else {
-                            Term::Var(self.fresh_var("slen"))
-                        };
-                        let new_len = Term::add(old_len, add_len);
-                        self.prove_obligation(
-                            &st.assumptions,
-                            &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
-                            expr.span,
-                            format!("`{}.push_str(...)` may overflow `String` length (`usize::MAX`)", recv_name),
-                        );
-                        st.env.insert(len_k, new_len);
-                        out.push((st, Term::Const(0)));
-                    }
-                    return out;
-                } else if method == "push" && args.len() == 1 {
-                    let recv_name = extract_root_var(receiver).unwrap_or_else(|| "vec".to_string());
-                    let elem_ty = match state.var_types.get(&recv_name).map(|t| t.strip_ref()) {
-                        Some(Type::Vec(elem)) => (**elem).clone(),
-                        _ => Type::I64,
-                    };
-                    let val_evals = self.verify_expr(&args[0], state, Some(&elem_ty), entry_dec);
-                    let mut out = Vec::new();
-                    for (mut st, val_term) in val_evals {
-                        let len_k = format!("{}#len", recv_name);
-                        let old_len = st
-                            .env
-                            .get(&len_k)
-                            .cloned()
-                            .unwrap_or_else(|| Term::Var(len_k.clone()));
-                        let new_len = Term::add(old_len.clone(), Term::Const(1));
-                        self.prove_obligation(
-                            &st.assumptions,
-                            &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
-                            expr.span,
-                            format!("`{}.push(...)` may overflow `Vec` length (`usize::MAX`)", recv_name),
-                        );
-                        st.env.insert(format!("{}[{}]", recv_name, old_len), val_term);
-                        st.env.insert(len_k, new_len);
-                        out.push((st, Term::Const(0)));
-                    }
-                    return out;
-                } else if method == "pop" && args.is_empty() {
-                    let mut st = state;
-                    let recv_name = extract_root_var(receiver).unwrap_or_else(|| "vec".to_string());
-                    let elem_ty = match st.var_types.get(&recv_name).map(|t| t.strip_ref()) {
-                        Some(Type::Vec(elem)) => (**elem).clone(),
-                        _ => Type::I64,
-                    };
-                    let len_k = format!("{}#len", recv_name);
-                    let old_len = st
-                        .env
-                        .get(&len_k)
-                        .cloned()
-                        .unwrap_or_else(|| Term::Var(len_k.clone()));
-                    self.prove_obligation(
-                        &st.assumptions,
-                        &Formula::Cmp(CmpOp::Gt, old_len.clone(), Term::Const(0)),
-                        expr.span,
-                        format!("cannot pop from potentially empty `Vec` `{}`", recv_name),
-                    );
-                    let new_len = Term::sub(old_len, Term::Const(1));
-                    let elem_k = format!("{}[{}]", recv_name, new_len);
-                    let popped = if let Some(val) = st.env.remove(&elem_k) {
-                        val
-                    } else {
-                        let fv = Term::Var(self.fresh_var(&format!("{}_pop", recv_name)));
-                        add_type_bounds(&fv, &elem_ty, &mut st.assumptions);
-                        fv
-                    };
-                    st.env.insert(len_k, new_len);
-                    return vec![(st, popped)];
-                }
-                let v = Term::Var(self.fresh_var("method"));
-                vec![(state, v)]
-            }
+            } => self.verify_method_call(receiver, method, args, expr.span, state, entry_dec),
             ExprKind::Index { base, index } => {
                 let idx_evals = self.verify_expr(index, state, Some(&Type::Usize), entry_dec);
                 let mut out = Vec::new();
@@ -1426,7 +1308,119 @@ impl<'a> FnVerifier<'a> {
                     })
                     .collect()
             }
-            ExprKind::VecNew => vec![(state, Term::Const(0))],
+            ExprKind::VecNew | ExprKind::ArenaNew | ExprKind::MapNew => {
+                let mut st = state;
+                let sv = self.fresh_var("col");
+                st.env.insert(format!("{}#len", sv), Term::Const(0));
+                vec![(st, Term::Var(sv))]
+            }
+            ExprKind::OptSome(inner) => {
+                let exp_i = expected.and_then(|t| match t {
+                    Type::Option(i) => Some(i.as_ref()),
+                    _ => None,
+                });
+                let evals = self.verify_expr(inner, state, exp_i, entry_dec);
+                evals
+                    .into_iter()
+                    .map(|(mut st, val)| {
+                        let ov = self.fresh_var("opt");
+                        st.env.insert(format!("{}#tag", ov), Term::Const(1));
+                        st.env.insert(format!("{}#p0", ov), val);
+                        (st, Term::Var(ov))
+                    })
+                    .collect()
+            }
+            ExprKind::OptNone => {
+                let mut st = state;
+                let ov = self.fresh_var("opt");
+                st.env.insert(format!("{}#tag", ov), Term::Const(0));
+                vec![(st, Term::Var(ov))]
+            }
+            ExprKind::ResOk(inner) => {
+                let exp_i = expected.and_then(|t| match t {
+                    Type::Result(ok_t, _) => Some(ok_t.as_ref()),
+                    _ => None,
+                });
+                let evals = self.verify_expr(inner, state, exp_i, entry_dec);
+                evals
+                    .into_iter()
+                    .map(|(mut st, val)| {
+                        let rv = self.fresh_var("res");
+                        st.env.insert(format!("{}#tag", rv), Term::Const(1));
+                        st.env.insert(format!("{}#p0", rv), val);
+                        (st, Term::Var(rv))
+                    })
+                    .collect()
+            }
+            ExprKind::ResErr(inner) => {
+                let exp_i = expected.and_then(|t| match t {
+                    Type::Result(_, err_t) => Some(err_t.as_ref()),
+                    _ => None,
+                });
+                let evals = self.verify_expr(inner, state, exp_i, entry_dec);
+                evals
+                    .into_iter()
+                    .map(|(mut st, val)| {
+                        let rv = self.fresh_var("res");
+                        st.env.insert(format!("{}#tag", rv), Term::Const(0));
+                        st.env.insert(format!("{}#p1", rv), val);
+                        (st, Term::Var(rv))
+                    })
+                    .collect()
+            }
+            ExprKind::FsReadToString(path) => {
+                let evals = self.verify_expr(path, state, Some(&Type::Str), entry_dec);
+                evals
+                    .into_iter()
+                    .map(|(mut st, _)| {
+                        let rv = self.fresh_var("fs_read");
+                        st.env.insert(format!("{}#tag", rv), Term::Var(format!("{}#tag", rv)));
+                        let tt = Term::Var(format!("{}#tag", rv));
+                        st.assumptions.push(Formula::Cmp(CmpOp::Ge, tt.clone(), Term::Const(0)));
+                        st.assumptions.push(Formula::Cmp(CmpOp::Le, tt, Term::Const(1)));
+                        let p0 = self.fresh_var("fs_content");
+                        let lt = Term::Var(format!("{}#len", p0));
+                        st.env.insert(format!("{}#p0", rv), Term::Var(p0.clone()));
+                        st.env.insert(format!("{}#len", p0), lt.clone());
+                        add_type_bounds(&lt, &Type::Usize, &mut st.assumptions);
+                        (st, Term::Var(rv))
+                    })
+                    .collect()
+            }
+            ExprKind::FsWrite { path, content } => {
+                let p_evals = self.verify_expr(path, state, Some(&Type::Str), entry_dec);
+                let mut out = Vec::new();
+                for (st1, _) in p_evals {
+                    for (mut st2, _) in self.verify_expr(content, st1, Some(&Type::Str), entry_dec)
+                    {
+                        let rv = self.fresh_var("fs_write");
+                        let tt = Term::Var(format!("{}#tag", rv));
+                        st2.env.insert(format!("{}#tag", rv), tt.clone());
+                        st2.assumptions.push(Formula::Cmp(CmpOp::Ge, tt.clone(), Term::Const(0)));
+                        st2.assumptions.push(Formula::Cmp(CmpOp::Le, tt, Term::Const(1)));
+                        out.push((st2, Term::Var(rv)));
+                    }
+                }
+                out
+            }
+            ExprKind::EnvArgs => {
+                let mut st = state;
+                let av = self.fresh_var("env_args");
+                let lt = Term::Var(format!("{}#len", av));
+                st.env.insert(format!("{}#len", av), lt.clone());
+                add_type_bounds(&lt, &Type::Usize, &mut st.assumptions);
+                vec![(st, Term::Var(av))]
+            }
+            ExprKind::ProcessExit(code) => {
+                let evals = self.verify_expr(code, state, Some(&Type::I32), entry_dec);
+                evals
+                    .into_iter()
+                    .map(|(mut st, _)| {
+                        st.returned = true;
+                        (st, Term::Const(0))
+                    })
+                    .collect()
+            }
             ExprKind::EnumInit {
                 enum_name,
                 variant,
@@ -1470,256 +1464,10 @@ impl<'a> FnVerifier<'a> {
                     .collect()
             }
             ExprKind::Match { scrutinee, arms } => {
-                let scrut_evals = self.verify_expr(scrutinee, state, None, entry_dec);
-                let scrut_root = extract_root_var(scrutinee);
-                let mut out = Vec::new();
-                for (st, scrut_t) in scrut_evals {
-                    let mut prior_negs: Vec<Formula> = Vec::new();
-                    for arm in arms {
-                        let mut arm_st = st.clone();
-                        arm_st.assumptions.extend(prior_negs.iter().cloned());
-                        let arm_cond = match &arm.pattern {
-                            Pattern::Wildcard => None,
-                            Pattern::IntLit(n) => {
-                                Some(Formula::Cmp(CmpOp::Eq, scrut_t.clone(), Term::Const(*n)))
-                            }
-                            Pattern::BoolLit(b) => Some(Formula::Cmp(
-                                CmpOp::Eq,
-                                scrut_t.clone(),
-                                Term::Const(if *b { 1 } else { 0 }),
-                            )),
-                            Pattern::EnumVariant {
-                                enum_name,
-                                variant,
-                                bindings,
-                            } => {
-                                let edef = self.checked.enums.get(enum_name);
-                                let vidx = edef
-                                    .and_then(|e| e.variants.iter().position(|v| &v.name == variant))
-                                    .unwrap_or(0);
-                                let tag_t = if let Some(ref rv) = scrut_root {
-                                    arm_st
-                                        .env
-                                        .get(&format!("{}#tag", rv))
-                                        .cloned()
-                                        .unwrap_or_else(|| Term::Var(format!("{}#tag", rv)))
-                                } else if let Term::Var(ref sv) = scrut_t {
-                                    arm_st
-                                        .env
-                                        .get(&format!("{}#tag", sv))
-                                        .cloned()
-                                        .unwrap_or_else(|| Term::Var(format!("{}#tag", sv)))
-                                } else {
-                                    scrut_t.clone()
-                                };
-                                if let Some(vdef) =
-                                    edef.and_then(|e| e.variants.iter().find(|v| &v.name == variant))
-                                {
-                                    for (i, (bname, fty)) in
-                                        bindings.iter().zip(vdef.fields.iter()).enumerate()
-                                    {
-                                        let bound_t = if let Some(ref rv) = scrut_root {
-                                            arm_st.env.get(&format!("{}#p{}", rv, i)).cloned()
-                                        } else if let Term::Var(ref sv) = scrut_t {
-                                            arm_st.env.get(&format!("{}#p{}", sv, i)).cloned()
-                                        } else {
-                                            None
-                                        }
-                                        .unwrap_or_else(|| Term::Var(self.fresh_var(bname)));
-                                        arm_st.env.insert(bname.clone(), bound_t.clone());
-                                        arm_st.var_types.insert(bname.clone(), fty.clone());
-                                        add_type_bounds(&bound_t, fty, &mut arm_st.assumptions);
-                                    }
-                                }
-                                Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(vidx as i128)))
-                            }
-                        };
-                        if let Some(ref cf) = arm_cond {
-                            arm_st.assumptions.push(cf.clone());
-                        }
-                        if self.solver.check_sat(&Formula::and(arm_st.assumptions.clone()))
-                            != SatResult::Unsat
-                        {
-                            for (nst, val) in
-                                self.verify_expr(&arm.body, arm_st, expected, entry_dec)
-                            {
-                                out.push((nst, val));
-                            }
-                        }
-                        if let Some(cf) = arm_cond {
-                            prior_negs.push(Formula::not(cf));
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                out
+                self.verify_match(scrutinee, arms, state, expected, entry_dec)
             }
             ExprKind::Call { callee, args } => {
-                if callee == "println" || callee == "panic" {
-                    let mut states = vec![state];
-                    for a in args {
-                        let mut next = Vec::new();
-                        for st in states {
-                            for (nst, _) in self.verify_expr(a, st, None, entry_dec) {
-                                next.push(nst);
-                            }
-                        }
-                        states = next;
-                    }
-                    return states.into_iter().map(|s| (s, Term::Const(0))).collect();
-                }
-
-                let Some(callee_def) = self.fn_defs.get(callee).copied() else {
-                    return vec![(state, Term::Const(0))];
-                };
-
-                // Evaluate all arguments
-                let mut arg_states: Vec<(SymState, Vec<Term>)> = vec![(state, Vec::new())];
-                for (i, arg) in args.iter().enumerate() {
-                    let pty = callee_def.params.get(i).map(|p| &p.ty);
-                    let mut next = Vec::new();
-                    for (st, acc) in arg_states {
-                        for (nst, at) in self.verify_expr(arg, st, pty, entry_dec) {
-                            let mut nacc = acc.clone();
-                            nacc.push(at);
-                            next.push((nst, nacc));
-                        }
-                    }
-                    arg_states = next;
-                }
-
-                let mut out = Vec::new();
-                for (mut st, arg_terms) in arg_states {
-                    // Build callee parameter environment (including struct fields & slice lens)
-                    let mut callee_old_env = HashMap::new();
-                    for (i, param) in callee_def.params.iter().enumerate() {
-                        if let Some(at) = arg_terms.get(i) {
-                            callee_old_env.insert(param.name.clone(), at.clone());
-                        }
-                        if let Some(arg_expr) = args.get(i) {
-                            if let Some(arg_var) = extract_root_var(arg_expr) {
-                                if let Some(l) = st.env.get(&format!("{}#len", arg_var)).cloned() {
-                                    callee_old_env.insert(format!("{}#len", param.name), l);
-                                }
-                                if let Type::Struct(sname) = param.ty.strip_ref() {
-                                    if let Some(sdef) = self.checked.structs.get(sname) {
-                                        for fd in &sdef.fields {
-                                            if let Some(fv) =
-                                                st.env.get(&format!("{}.{}", arg_var, fd.name)).cloned()
-                                            {
-                                                callee_old_env
-                                                    .insert(format!("{}.{}", param.name, fd.name), fv);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 1. Prove callee's `requires`!
-                    for req in &callee_def.requires {
-                        if let Some(form) = expr_to_formula(
-                            req,
-                            &callee_old_env,
-                            &callee_old_env,
-                            None,
-                            &self.checked.structs,
-                        ) {
-                            self.prove_obligation(
-                                &st.assumptions,
-                                &form,
-                                expr.span,
-                                format!("precondition (`requires`) of `{}` not satisfied at call site", callee),
-                            );
-                        }
-                    }
-
-                    // 2. If direct or mutual recursive call with `decreases`, prove termination measure strictly decreases!
-                    let is_mutual_rec = callee != &self.f.name
-                        && self.checked.recursive_fns.contains(callee)
-                        && self.checked.recursive_fns.contains(&self.f.name);
-                    if callee == &self.f.name || is_mutual_rec {
-                        if let (Some(callee_dec), Some(d_entry)) = (&callee_def.decreases, entry_dec) {
-                            let tmp_state = SymState {
-                                assumptions: st.assumptions.clone(),
-                                env: callee_old_env.clone(),
-                                old_env: callee_old_env.clone(),
-                                var_types: st.var_types.clone(),
-                                returned: false,
-                                broke: false,
-                                continued: false,
-                            };
-                            if let Some(d_call) = self.eval_pure_term(callee_dec, &tmp_state) {
-                                self.prove_obligation(
-                                    &st.assumptions,
-                                    &Formula::and(vec![
-                                        Formula::Cmp(CmpOp::Ge, d_call.clone(), Term::Const(0)),
-                                        Formula::Cmp(CmpOp::Lt, d_call, d_entry.clone()),
-                                    ]),
-                                    expr.span,
-                                    format!("recursive call to `{}` does not strictly decrease termination measure", callee),
-                                );
-                            }
-                        }
-                    }
-
-                    // 3. Havoc `&mut` arguments and assume callee's `ensures`!
-                    let mut callee_post_env = callee_old_env.clone();
-                    for (i, param) in callee_def.params.iter().enumerate() {
-                        if matches!(param.ty, Type::MutRef(_)) {
-                            if let Some(arg_expr) = args.get(i) {
-                                if let Some(arg_var) = extract_root_var(arg_expr) {
-                                    self.havoc_var(&mut st, &arg_var);
-                                    if let Some(nt) = st.env.get(&arg_var).cloned() {
-                                        callee_post_env.insert(param.name.clone(), nt);
-                                    }
-                                    if let Type::Struct(sname) = param.ty.strip_ref() {
-                                        if let Some(sdef) = self.checked.structs.get(sname) {
-                                            for fd in &sdef.fields {
-                                                if let Some(fv) =
-                                                    st.env.get(&format!("{}.{}", arg_var, fd.name)).cloned()
-                                                {
-                                                    callee_post_env
-                                                        .insert(format!("{}.{}", param.name, fd.name), fv);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let ret_name = self.fresh_var(&format!("ret_{}", callee));
-                    let ret_var = Term::Var(ret_name.clone());
-                    add_type_bounds(&ret_var, callee_def.ret_ty.strip_ref(), &mut st.assumptions);
-                    if let Type::Struct(sname) = callee_def.ret_ty.strip_ref() {
-                        if let Some(sdef) = self.checked.structs.get(sname) {
-                            for fd in &sdef.fields {
-                                let fk = format!("{}.{}", ret_name, fd.name);
-                                let ft = Term::Var(fk.clone());
-                                st.env.insert(fk, ft.clone());
-                                callee_post_env.insert(format!("result.{}", fd.name), ft.clone());
-                                add_type_bounds(&ft, &fd.ty, &mut st.assumptions);
-                            }
-                        }
-                    }
-                    for ens in &callee_def.ensures {
-                        if let Some(form) = expr_to_formula(
-                            ens,
-                            &callee_post_env,
-                            &callee_old_env,
-                            Some(&ret_var),
-                            &self.checked.structs,
-                        ) {
-                            st.assumptions.push(form);
-                        }
-                    }
-                    out.push((st, ret_var));
-                }
-                out
+                self.verify_call(callee, args, expr.span, state, entry_dec)
             }
             ExprKind::Block(b) => {
                 let res = self.verify_block(b, vec![state], entry_dec);
@@ -1729,6 +1477,764 @@ impl<'a> FnVerifier<'a> {
             }
             ExprKind::Result | ExprKind::Old(_) => vec![(state, Term::Const(0))],
         }
+    }
+
+    #[inline(never)]
+    fn verify_if(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_block: Option<&Block>,
+        state: SymState,
+        entry_dec: Option<&Term>,
+    ) -> Vec<(SymState, Term)> {
+        let cond_states = self.verify_expr(cond, state, Some(&Type::Bool), entry_dec);
+        let mut out = Vec::new();
+        for (st, _) in cond_states {
+            let cf = expr_to_formula(cond, &st.env, &st.old_env, None, &self.checked.structs);
+            let mut then_st = st.clone();
+            if let Some(ref f) = cf {
+                then_st.assumptions.push(f.clone());
+            }
+            if self.solver.check_sat(&Formula::and(then_st.assumptions.clone())) != SatResult::Unsat
+            {
+                for (nst, val) in self.verify_block(then_block, vec![then_st], entry_dec) {
+                    out.push((nst, val.unwrap_or(Term::Const(0))));
+                }
+            }
+            let mut else_st = st;
+            if let Some(ref f) = cf {
+                else_st.assumptions.push(Formula::not(f.clone()));
+            }
+            if self.solver.check_sat(&Formula::and(else_st.assumptions.clone())) != SatResult::Unsat
+            {
+                if let Some(eb) = else_block {
+                    for (nst, val) in self.verify_block(eb, vec![else_st], entry_dec) {
+                        out.push((nst, val.unwrap_or(Term::Const(0))));
+                    }
+                } else {
+                    out.push((else_st, Term::Const(0)));
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn verify_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+        state: SymState,
+        entry_dec: Option<&Term>,
+    ) -> Vec<(SymState, Term)> {
+        if method == "len" {
+            if let ExprKind::Var(v) = &receiver.kind {
+                let lk = format!("{}#len", v);
+                let t = state.env.get(&lk).cloned().unwrap_or_else(|| Term::Var(lk));
+                return vec![(state, t)];
+            }
+        } else if method == "is_empty"
+            || method == "is_some"
+            || method == "is_none"
+            || method == "is_ok"
+            || method == "is_err"
+            || method == "contains"
+        {
+            let v = Term::Var(self.fresh_var(method));
+            return vec![(state, v)];
+        } else if method == "as_str" && args.is_empty() {
+            if let Some(v) = extract_root_var(receiver) {
+                let t = state.env.get(&v).cloned().unwrap_or_else(|| Term::Var(v));
+                return vec![(state, t)];
+            }
+        } else if method == "unwrap" && args.is_empty() {
+            let mut st = state;
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "opt".to_string());
+            let tag_t = st
+                .env
+                .get(&format!("{}#tag", recv_name))
+                .cloned()
+                .unwrap_or_else(|| Term::Var(format!("{}#tag", recv_name)));
+            let is_res = matches!(
+                st.var_types.get(&recv_name).map(|t| t.strip_ref()),
+                Some(Type::Result(_, _))
+            );
+            let msg = if is_res {
+                format!("cannot `unwrap` potentially `Err` `Result` `{}`", recv_name)
+            } else {
+                format!("cannot `unwrap` potentially `None` `Option` `{}`", recv_name)
+            };
+            self.prove_obligation(
+                &st.assumptions,
+                &Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(1)),
+                span,
+                msg,
+            );
+            let inner_ty = match st.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Option(t)) | Some(Type::Result(t, _)) => (**t).clone(),
+                _ => Type::I64,
+            };
+            let p0 = st
+                .env
+                .get(&format!("{}#p0", recv_name))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let fv = Term::Var(self.fresh_var(&format!("{}_ok", recv_name)));
+                    add_type_bounds(&fv, &inner_ty, &mut st.assumptions);
+                    fv
+                });
+            return vec![(st, p0)];
+        } else if method == "unwrap_err" && args.is_empty() {
+            let mut st = state;
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "res".to_string());
+            let tag_t = st
+                .env
+                .get(&format!("{}#tag", recv_name))
+                .cloned()
+                .unwrap_or_else(|| Term::Var(format!("{}#tag", recv_name)));
+            self.prove_obligation(
+                &st.assumptions,
+                &Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(0)),
+                span,
+                format!("cannot `unwrap_err` potentially `Ok` `Result` `{}`", recv_name),
+            );
+            let err_ty = match st.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Result(_, e)) => (**e).clone(),
+                _ => Type::String,
+            };
+            let p1 = st
+                .env
+                .get(&format!("{}#p1", recv_name))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let fv = Term::Var(self.fresh_var(&format!("{}_err", recv_name)));
+                    add_type_bounds(&fv, &err_ty, &mut st.assumptions);
+                    fv
+                });
+            return vec![(st, p1)];
+        } else if method == "alloc" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "arena".to_string());
+            let elem_ty = match state.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Arena(elem)) => (**elem).clone(),
+                _ => Type::I64,
+            };
+            let val_evals = self.verify_expr(&args[0], state, Some(&elem_ty), entry_dec);
+            let mut out = Vec::new();
+            for (mut st, val_term) in val_evals {
+                let len_k = format!("{}#len", recv_name);
+                let old_len = st
+                    .env
+                    .get(&len_k)
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var(len_k.clone()));
+                let new_len = Term::add(old_len.clone(), Term::Const(1));
+                self.prove_obligation(
+                    &st.assumptions,
+                    &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
+                    span,
+                    format!("`{}.alloc(...)` may overflow `Arena` length (`usize::MAX`)", recv_name),
+                );
+                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term);
+                st.env.insert(len_k, new_len);
+                out.push((st, old_len));
+            }
+            return out;
+        } else if method == "insert" && args.len() == 2 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "map".to_string());
+            let val_ty = match state.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Map(v)) => (**v).clone(),
+                _ => Type::I64,
+            };
+            let key_sym = map_key_sym(&args[0]);
+            let k_evals = self.verify_expr(&args[0], state, Some(&Type::Str), entry_dec);
+            let mut out = Vec::new();
+            for (st1, _) in k_evals {
+                for (mut st2, val_t) in self.verify_expr(&args[1], st1, Some(&val_ty), entry_dec) {
+                    let len_k = format!("{}#len", recv_name);
+                    let old_len = st2
+                        .env
+                        .get(&len_k)
+                        .cloned()
+                        .unwrap_or_else(|| Term::Var(len_k.clone()));
+                    let max_new = Term::add(old_len.clone(), Term::Const(1));
+                    self.prove_obligation(
+                        &st2.assumptions,
+                        &Formula::Cmp(CmpOp::Le, max_new.clone(), Term::Const(u64::MAX as i128)),
+                        span,
+                        format!("`{}.insert(...)` may overflow `Map` length (`usize::MAX`)", recv_name),
+                    );
+                    let new_len = Term::Var(self.fresh_var(&format!("{}_len", recv_name)));
+                    st2.assumptions.push(Formula::Cmp(CmpOp::Ge, new_len.clone(), old_len));
+                    st2.assumptions.push(Formula::Cmp(CmpOp::Le, new_len.clone(), max_new));
+                    st2.assumptions.push(Formula::Cmp(CmpOp::Ge, new_len.clone(), Term::Const(1)));
+                    st2.env.insert(len_k, new_len);
+                    st2.assumptions
+                        .push(Formula::BoolVar(format!("{}#has({})", recv_name, key_sym)));
+                    st2.env
+                        .insert(format!("{}#val({})", recv_name, key_sym), val_t);
+                    out.push((st2, Term::Const(0)));
+                }
+            }
+            return out;
+        } else if method == "get" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "col".to_string());
+            let rty = state.var_types.get(&recv_name).map(|t| t.strip_ref()).cloned();
+            if matches!(rty, Some(Type::Arena(_))) {
+                let elem_ty = match rty {
+                    Some(Type::Arena(elem)) => *elem,
+                    _ => Type::I64,
+                };
+                let idx_evals = self.verify_expr(&args[0], state, Some(&Type::Usize), entry_dec);
+                let mut out = Vec::new();
+                for (mut st, idx_t) in idx_evals {
+                    let len_t = st
+                        .env
+                        .get(&format!("{}#len", recv_name))
+                        .cloned()
+                        .unwrap_or_else(|| Term::Var(format!("{}#len", recv_name)));
+                    self.prove_obligation(
+                        &st.assumptions,
+                        &Formula::and(vec![
+                            Formula::Cmp(CmpOp::Ge, idx_t.clone(), Term::Const(0)),
+                            Formula::Cmp(CmpOp::Lt, idx_t.clone(), len_t),
+                        ]),
+                        span,
+                        format!("arena index out of bounds on `{}`", recv_name),
+                    );
+                    let elem_k = format!("{}[{}]", recv_name, idx_t);
+                    let res = st.env.get(&elem_k).cloned().unwrap_or_else(|| {
+                        let fv = Term::Var(self.fresh_var(&format!("{}_elem", recv_name)));
+                        add_type_bounds(&fv, &elem_ty, &mut st.assumptions);
+                        fv
+                    });
+                    out.push((st, res));
+                }
+                return out;
+            } else {
+                let val_ty = match rty {
+                    Some(Type::Map(v)) => *v,
+                    _ => Type::I64,
+                };
+                let key_sym = map_key_sym(&args[0]);
+                let k_evals = self.verify_expr(&args[0], state, Some(&Type::Str), entry_dec);
+                let mut out = Vec::new();
+                for (mut st, _) in k_evals {
+                    let ov = self.fresh_var("map_get");
+                    let tag_t = Term::Var(format!("{}#tag", ov));
+                    st.env.insert(format!("{}#tag", ov), tag_t.clone());
+                    st.assumptions
+                        .push(Formula::Cmp(CmpOp::Ge, tag_t.clone(), Term::Const(0)));
+                    st.assumptions
+                        .push(Formula::Cmp(CmpOp::Le, tag_t.clone(), Term::Const(1)));
+                    let has_f = Formula::BoolVar(format!("{}#has({})", recv_name, key_sym));
+                    st.assumptions.push(Formula::implies(
+                        has_f.clone(),
+                        Formula::Cmp(CmpOp::Eq, tag_t.clone(), Term::Const(1)),
+                    ));
+                    st.assumptions.push(Formula::implies(
+                        Formula::not(has_f),
+                        Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(0)),
+                    ));
+                    let p0 = st
+                        .env
+                        .get(&format!("{}#val({})", recv_name, key_sym))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let fv = Term::Var(self.fresh_var("map_val"));
+                            add_type_bounds(&fv, &val_ty, &mut st.assumptions);
+                            fv
+                        });
+                    st.env.insert(format!("{}#p0", ov), p0);
+                    out.push((st, Term::Var(ov)));
+                }
+                return out;
+            }
+        } else if method == "byte_at" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "str".to_string());
+            let idx_evals = self.verify_expr(&args[0], state, Some(&Type::Usize), entry_dec);
+            let mut out = Vec::new();
+            for (mut st, idx_t) in idx_evals {
+                let len_t = st
+                    .env
+                    .get(&format!("{}#len", recv_name))
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var(format!("{}#len", recv_name)));
+                self.prove_obligation(
+                    &st.assumptions,
+                    &Formula::and(vec![
+                        Formula::Cmp(CmpOp::Ge, idx_t.clone(), Term::Const(0)),
+                        Formula::Cmp(CmpOp::Lt, idx_t, len_t),
+                    ]),
+                    span,
+                    format!("byte index out of bounds on `{}`", recv_name),
+                );
+                let bv = Term::Var(self.fresh_var("byte"));
+                add_type_bounds(&bv, &Type::U8, &mut st.assumptions);
+                out.push((st, bv));
+            }
+            return out;
+        } else if method == "push_byte" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "String".to_string());
+            let val_evals = self.verify_expr(&args[0], state, Some(&Type::U8), entry_dec);
+            let mut out = Vec::new();
+            for (mut st, _) in val_evals {
+                let len_k = format!("{}#len", recv_name);
+                let old_len = st
+                    .env
+                    .get(&len_k)
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var(len_k.clone()));
+                let new_len = Term::add(old_len, Term::Const(1));
+                self.prove_obligation(
+                    &st.assumptions,
+                    &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
+                    span,
+                    format!(
+                        "`{}.push_byte(...)` may overflow `String` length (`usize::MAX`)",
+                        recv_name
+                    ),
+                );
+                st.env.insert(len_k, new_len);
+                out.push((st, Term::Const(0)));
+            }
+            return out;
+        } else if method == "push_str" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "String".to_string());
+            let val_evals = self.verify_expr(&args[0], state, Some(&Type::Str), entry_dec);
+            let mut out = Vec::new();
+            for (mut st, arg_t) in val_evals {
+                let len_k = format!("{}#len", recv_name);
+                let old_len = st
+                    .env
+                    .get(&len_k)
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var(len_k.clone()));
+                let add_len = if let ExprKind::StrLit(s) = &args[0].kind {
+                    Term::Const(s.len() as i128)
+                } else if let Term::Var(ref src) = arg_t {
+                    st.env
+                        .get(&format!("{}#len", src))
+                        .cloned()
+                        .unwrap_or_else(|| Term::Var(format!("{}#len", src)))
+                } else {
+                    Term::Var(self.fresh_var("slen"))
+                };
+                let new_len = Term::add(old_len, add_len);
+                self.prove_obligation(
+                    &st.assumptions,
+                    &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
+                    span,
+                    format!(
+                        "`{}.push_str(...)` may overflow `String` length (`usize::MAX`)",
+                        recv_name
+                    ),
+                );
+                st.env.insert(len_k, new_len);
+                out.push((st, Term::Const(0)));
+            }
+            return out;
+        } else if method == "push" && args.len() == 1 {
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "vec".to_string());
+            let elem_ty = match state.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Vec(elem)) => (**elem).clone(),
+                _ => Type::I64,
+            };
+            let val_evals = self.verify_expr(&args[0], state, Some(&elem_ty), entry_dec);
+            let mut out = Vec::new();
+            for (mut st, val_term) in val_evals {
+                let len_k = format!("{}#len", recv_name);
+                let old_len = st
+                    .env
+                    .get(&len_k)
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var(len_k.clone()));
+                let new_len = Term::add(old_len.clone(), Term::Const(1));
+                self.prove_obligation(
+                    &st.assumptions,
+                    &Formula::Cmp(CmpOp::Le, new_len.clone(), Term::Const(u64::MAX as i128)),
+                    span,
+                    format!(
+                        "`{}.push(...)` may overflow `Vec` length (`usize::MAX`)",
+                        recv_name
+                    ),
+                );
+                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term);
+                st.env.insert(len_k, new_len);
+                out.push((st, Term::Const(0)));
+            }
+            return out;
+        } else if method == "pop" && args.is_empty() {
+            let mut st = state;
+            let recv_name = extract_root_var(receiver).unwrap_or_else(|| "vec".to_string());
+            let elem_ty = match st.var_types.get(&recv_name).map(|t| t.strip_ref()) {
+                Some(Type::Vec(elem)) => (**elem).clone(),
+                _ => Type::I64,
+            };
+            let len_k = format!("{}#len", recv_name);
+            let old_len = st
+                .env
+                .get(&len_k)
+                .cloned()
+                .unwrap_or_else(|| Term::Var(len_k.clone()));
+            self.prove_obligation(
+                &st.assumptions,
+                &Formula::Cmp(CmpOp::Gt, old_len.clone(), Term::Const(0)),
+                span,
+                format!("cannot pop from potentially empty `Vec` `{}`", recv_name),
+            );
+            let new_len = Term::sub(old_len, Term::Const(1));
+            let elem_k = format!("{}[{}]", recv_name, new_len);
+            let popped = if let Some(val) = st.env.remove(&elem_k) {
+                val
+            } else {
+                let fv = Term::Var(self.fresh_var(&format!("{}_pop", recv_name)));
+                add_type_bounds(&fv, &elem_ty, &mut st.assumptions);
+                fv
+            };
+            st.env.insert(len_k, new_len);
+            return vec![(st, popped)];
+        }
+        let v = Term::Var(self.fresh_var("method"));
+        vec![(state, v)]
+    }
+
+    #[inline(never)]
+    fn verify_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        state: SymState,
+        expected: Option<&Type>,
+        entry_dec: Option<&Term>,
+    ) -> Vec<(SymState, Term)> {
+        let scrut_evals = self.verify_expr(scrutinee, state, None, entry_dec);
+        let scrut_root = extract_root_var(scrutinee);
+        let mut out = Vec::new();
+        for (st, scrut_t) in scrut_evals {
+            let scrut_ty = scrut_root
+                .as_ref()
+                .and_then(|rv| st.var_types.get(rv))
+                .map(|t| t.strip_ref().clone());
+            let mut prior_negs: Vec<Formula> = Vec::new();
+            for arm in arms {
+                let mut arm_st = st.clone();
+                arm_st.assumptions.extend(prior_negs.iter().cloned());
+                let get_tag = |ast: &SymState| -> Term {
+                    if let Some(ref rv) = scrut_root {
+                        ast.env
+                            .get(&format!("{}#tag", rv))
+                            .cloned()
+                            .unwrap_or_else(|| Term::Var(format!("{}#tag", rv)))
+                    } else if let Term::Var(ref sv) = scrut_t {
+                        ast.env
+                            .get(&format!("{}#tag", sv))
+                            .cloned()
+                            .unwrap_or_else(|| Term::Var(format!("{}#tag", sv)))
+                    } else {
+                        scrut_t.clone()
+                    }
+                };
+                let get_payload = |ast: &SymState, idx: usize| -> Option<Term> {
+                    if let Some(ref rv) = scrut_root {
+                        ast.env.get(&format!("{}#p{}", rv, idx)).cloned()
+                    } else if let Term::Var(ref sv) = scrut_t {
+                        ast.env.get(&format!("{}#p{}", sv, idx)).cloned()
+                    } else {
+                        None
+                    }
+                };
+                let arm_cond = match &arm.pattern {
+                    Pattern::Wildcard => None,
+                    Pattern::IntLit(n) => {
+                        Some(Formula::Cmp(CmpOp::Eq, scrut_t.clone(), Term::Const(*n)))
+                    }
+                    Pattern::BoolLit(b) => Some(Formula::Cmp(
+                        CmpOp::Eq,
+                        scrut_t.clone(),
+                        Term::Const(if *b { 1 } else { 0 }),
+                    )),
+                    Pattern::OptSome(bname) => {
+                        let tag_t = get_tag(&arm_st);
+                        let bt = get_payload(&arm_st, 0)
+                            .unwrap_or_else(|| Term::Var(self.fresh_var(bname)));
+                        arm_st.env.insert(bname.clone(), bt.clone());
+                        if let Some(Type::Option(inner)) = &scrut_ty {
+                            arm_st.var_types.insert(bname.clone(), (**inner).clone());
+                            add_type_bounds(&bt, inner.strip_ref(), &mut arm_st.assumptions);
+                        }
+                        Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(1)))
+                    }
+                    Pattern::OptNone => {
+                        let tag_t = get_tag(&arm_st);
+                        Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(0)))
+                    }
+                    Pattern::ResOk(bname) => {
+                        let tag_t = get_tag(&arm_st);
+                        let bt = get_payload(&arm_st, 0)
+                            .unwrap_or_else(|| Term::Var(self.fresh_var(bname)));
+                        arm_st.env.insert(bname.clone(), bt.clone());
+                        if let Some(Type::Result(ok_t, _)) = &scrut_ty {
+                            arm_st.var_types.insert(bname.clone(), (**ok_t).clone());
+                            add_type_bounds(&bt, ok_t.strip_ref(), &mut arm_st.assumptions);
+                        }
+                        Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(1)))
+                    }
+                    Pattern::ResErr(bname) => {
+                        let tag_t = get_tag(&arm_st);
+                        let bt = get_payload(&arm_st, 1)
+                            .unwrap_or_else(|| Term::Var(self.fresh_var(bname)));
+                        arm_st.env.insert(bname.clone(), bt.clone());
+                        if let Some(Type::Result(_, err_t)) = &scrut_ty {
+                            arm_st.var_types.insert(bname.clone(), (**err_t).clone());
+                            add_type_bounds(&bt, err_t.strip_ref(), &mut arm_st.assumptions);
+                        }
+                        Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(0)))
+                    }
+                    Pattern::EnumVariant {
+                        enum_name,
+                        variant,
+                        bindings,
+                    } => {
+                        let edef = self.checked.enums.get(enum_name);
+                        let vidx = edef
+                            .and_then(|e| e.variants.iter().position(|v| &v.name == variant))
+                            .unwrap_or(0);
+                        let tag_t = get_tag(&arm_st);
+                        if let Some(vdef) =
+                            edef.and_then(|e| e.variants.iter().find(|v| &v.name == variant))
+                        {
+                            for (i, (bname, fty)) in
+                                bindings.iter().zip(vdef.fields.iter()).enumerate()
+                            {
+                                let bound_t = get_payload(&arm_st, i)
+                                    .unwrap_or_else(|| Term::Var(self.fresh_var(bname)));
+                                arm_st.env.insert(bname.clone(), bound_t.clone());
+                                arm_st.var_types.insert(bname.clone(), fty.clone());
+                                add_type_bounds(&bound_t, fty, &mut arm_st.assumptions);
+                            }
+                        }
+                        Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(vidx as i128)))
+                    }
+                };
+                if let Some(ref cf) = arm_cond {
+                    arm_st.assumptions.push(cf.clone());
+                }
+                if self.solver.check_sat(&Formula::and(arm_st.assumptions.clone()))
+                    != SatResult::Unsat
+                {
+                    for (nst, val) in self.verify_expr(&arm.body, arm_st, expected, entry_dec) {
+                        out.push((nst, val));
+                    }
+                }
+                if let Some(cf) = arm_cond {
+                    prior_negs.push(Formula::not(cf));
+                } else {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn verify_call(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        span: Span,
+        state: SymState,
+        entry_dec: Option<&Term>,
+    ) -> Vec<(SymState, Term)> {
+        if callee == "println" || callee == "eprintln" || callee == "panic" {
+            let mut states = vec![state];
+            for a in args {
+                let mut next = Vec::new();
+                for st in states {
+                    for (nst, _) in self.verify_expr(a, st, None, entry_dec) {
+                        next.push(nst);
+                    }
+                }
+                states = next;
+            }
+            return states.into_iter().map(|s| (s, Term::Const(0))).collect();
+        }
+
+        let Some(callee_def) = self.fn_defs.get(callee).copied() else {
+            return vec![(state, Term::Const(0))];
+        };
+
+        let mut arg_states: Vec<(SymState, Vec<Term>)> = vec![(state, Vec::new())];
+        for (i, arg) in args.iter().enumerate() {
+            let pty = callee_def.params.get(i).map(|p| &p.ty);
+            let mut next = Vec::new();
+            for (st, acc) in arg_states {
+                for (nst, at) in self.verify_expr(arg, st, pty, entry_dec) {
+                    let mut nacc = acc.clone();
+                    nacc.push(at);
+                    next.push((nst, nacc));
+                }
+            }
+            arg_states = next;
+        }
+
+        let mut out = Vec::new();
+        for (mut st, arg_terms) in arg_states {
+            let mut callee_old_env = HashMap::new();
+            for (i, param) in callee_def.params.iter().enumerate() {
+                if let Some(at) = arg_terms.get(i) {
+                    callee_old_env.insert(param.name.clone(), at.clone());
+                }
+                if let Some(arg_expr) = args.get(i) {
+                    if let Some(arg_var) = extract_root_var(arg_expr) {
+                        if let Some(l) = st.env.get(&format!("{}#len", arg_var)).cloned() {
+                            callee_old_env.insert(format!("{}#len", param.name), l);
+                        }
+                        if let Some(t) = st.env.get(&format!("{}#tag", arg_var)).cloned() {
+                            callee_old_env.insert(format!("{}#tag", param.name), t);
+                        }
+                        for p_i in 0..8 {
+                            if let Some(pv) =
+                                st.env.get(&format!("{}#p{}", arg_var, p_i)).cloned()
+                            {
+                                callee_old_env.insert(format!("{}#p{}", param.name, p_i), pv);
+                            }
+                        }
+                        if let Type::Struct(sname) = param.ty.strip_ref() {
+                            if let Some(sdef) = self.checked.structs.get(sname) {
+                                for fd in &sdef.fields {
+                                    if let Some(fv) =
+                                        st.env.get(&format!("{}.{}", arg_var, fd.name)).cloned()
+                                    {
+                                        callee_old_env
+                                            .insert(format!("{}.{}", param.name, fd.name), fv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for req in &callee_def.requires {
+                if let Some(form) = expr_to_formula(
+                    req,
+                    &callee_old_env,
+                    &callee_old_env,
+                    None,
+                    &self.checked.structs,
+                ) {
+                    self.prove_obligation(
+                        &st.assumptions,
+                        &form,
+                        span,
+                        format!("precondition (`requires`) of `{}` not satisfied at call site", callee),
+                    );
+                }
+            }
+
+            let is_mutual_rec = callee != self.f.name
+                && self.checked.recursive_fns.contains(callee)
+                && self.checked.recursive_fns.contains(&self.f.name);
+            if callee == self.f.name || is_mutual_rec {
+                if let (Some(callee_dec), Some(d_entry)) = (&callee_def.decreases, entry_dec) {
+                    let tmp_state = SymState {
+                        assumptions: st.assumptions.clone(),
+                        env: callee_old_env.clone(),
+                        old_env: callee_old_env.clone(),
+                        var_types: st.var_types.clone(),
+                        returned: false,
+                        broke: false,
+                        continued: false,
+                    };
+                    if let Some(d_call) = self.eval_pure_term(callee_dec, &tmp_state) {
+                        self.prove_obligation(
+                            &st.assumptions,
+                            &Formula::and(vec![
+                                Formula::Cmp(CmpOp::Ge, d_call.clone(), Term::Const(0)),
+                                Formula::Cmp(CmpOp::Lt, d_call, d_entry.clone()),
+                            ]),
+                            span,
+                            format!("recursive call to `{}` does not strictly decrease termination measure", callee),
+                        );
+                    }
+                }
+            }
+
+            let mut callee_post_env = callee_old_env.clone();
+            for (i, param) in callee_def.params.iter().enumerate() {
+                if matches!(param.ty, Type::MutRef(_)) {
+                    if let Some(arg_expr) = args.get(i) {
+                        if let Some(arg_var) = extract_root_var(arg_expr) {
+                            self.havoc_var(&mut st, &arg_var);
+                            if let Some(nt) = st.env.get(&arg_var).cloned() {
+                                callee_post_env.insert(param.name.clone(), nt);
+                            }
+                            if let Type::Struct(sname) = param.ty.strip_ref() {
+                                if let Some(sdef) = self.checked.structs.get(sname) {
+                                    for fd in &sdef.fields {
+                                        if let Some(fv) =
+                                            st.env.get(&format!("{}.{}", arg_var, fd.name)).cloned()
+                                        {
+                                            callee_post_env
+                                                .insert(format!("{}.{}", param.name, fd.name), fv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ret_name = self.fresh_var(&format!("ret_{}", callee));
+            let ret_var = Term::Var(ret_name.clone());
+            add_type_bounds(&ret_var, callee_def.ret_ty.strip_ref(), &mut st.assumptions);
+            if let Type::Struct(sname) = callee_def.ret_ty.strip_ref() {
+                if let Some(sdef) = self.checked.structs.get(sname) {
+                    for fd in &sdef.fields {
+                        let fk = format!("{}.{}", ret_name, fd.name);
+                        let ft = Term::Var(fk.clone());
+                        st.env.insert(fk, ft.clone());
+                        callee_post_env.insert(format!("result.{}", fd.name), ft.clone());
+                        add_type_bounds(&ft, &fd.ty, &mut st.assumptions);
+                    }
+                }
+            }
+            if matches!(
+                callee_def.ret_ty.strip_ref(),
+                Type::Option(_) | Type::Result(_, _)
+            ) {
+                let tt = Term::Var(format!("{}#tag", ret_name));
+                st.env.insert(format!("{}#tag", ret_name), tt.clone());
+                callee_post_env.insert("result#tag".to_string(), tt.clone());
+                st.assumptions
+                    .push(Formula::Cmp(CmpOp::Ge, tt.clone(), Term::Const(0)));
+                st.assumptions
+                    .push(Formula::Cmp(CmpOp::Le, tt, Term::Const(1)));
+                let p0 = Term::Var(format!("{}#p0", ret_name));
+                st.env.insert(format!("{}#p0", ret_name), p0.clone());
+                callee_post_env.insert("result#p0".to_string(), p0);
+                let p1 = Term::Var(format!("{}#p1", ret_name));
+                st.env.insert(format!("{}#p1", ret_name), p1.clone());
+                callee_post_env.insert("result#p1".to_string(), p1);
+            }
+            for ens in &callee_def.ensures {
+                if let Some(form) = expr_to_formula(
+                    ens,
+                    &callee_post_env,
+                    &callee_old_env,
+                    Some(&ret_var),
+                    &self.checked.structs,
+                ) {
+                    st.assumptions.push(form);
+                }
+            }
+            out.push((st, ret_var));
+        }
+        out
     }
 
     fn check_int_bounds(
@@ -1823,8 +2329,38 @@ impl<'a> FnVerifier<'a> {
                 .get(callee)
                 .map(|f| f.ret_ty.clone())
                 .unwrap_or(Type::Unit),
-            ExprKind::MethodCall { method, .. } if method == "len" => Type::Usize,
-            ExprKind::MethodCall { method, .. } if method == "is_empty" => Type::Bool,
+            ExprKind::MethodCall { method, .. } if method == "len" || method == "alloc" => {
+                Type::Usize
+            }
+            ExprKind::MethodCall { method, .. }
+                if method == "is_empty"
+                    || method == "is_some"
+                    || method == "is_none"
+                    || method == "is_ok"
+                    || method == "is_err"
+                    || method == "contains" =>
+            {
+                Type::Bool
+            }
+            ExprKind::MethodCall { receiver, method, .. } if method == "get" => {
+                match self.infer_expr_type(receiver, state).strip_ref() {
+                    Type::Arena(elem) => (**elem).clone(),
+                    Type::Map(v) => Type::Option(v.clone()),
+                    _ => Type::I64,
+                }
+            }
+            ExprKind::MethodCall { receiver, method, .. } if method == "unwrap" => {
+                match self.infer_expr_type(receiver, state).strip_ref() {
+                    Type::Option(t) | Type::Result(t, _) => (**t).clone(),
+                    _ => Type::I64,
+                }
+            }
+            ExprKind::MethodCall { receiver, method, .. } if method == "unwrap_err" => {
+                match self.infer_expr_type(receiver, state).strip_ref() {
+                    Type::Result(_, e) => (**e).clone(),
+                    _ => Type::String,
+                }
+            }
             ExprKind::MethodCall { method, .. } if method == "byte_at" => Type::U8,
             ExprKind::MethodCall { method, .. } if method == "as_str" => Type::Str,
             ExprKind::StringNew | ExprKind::StringFrom(_) => Type::String,
@@ -1898,14 +2434,46 @@ fn expr_to_term(
         ExprKind::MethodCall {
             receiver,
             method,
-            ..
-        } if method == "len" => {
+            args,
+        } if method == "len" && args.is_empty() => {
             if let ExprKind::Var(v) = &receiver.kind {
                 let lk = format!("{}#len", v);
                 return Some(env.get(&lk).cloned().unwrap_or_else(|| Term::Var(lk)));
             }
             let rt = expr_to_term(receiver, env, old_env, result_term)?;
             Some(Term::Var(format!("{}#len", rt)))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method == "unwrap" && args.is_empty() => {
+            if matches!(receiver.kind, ExprKind::Result) {
+                let pk = "result#p0".to_string();
+                return Some(env.get(&pk).cloned().unwrap_or_else(|| Term::Var(pk)));
+            }
+            if let ExprKind::Var(v) = &receiver.kind {
+                let pk = format!("{}#p0", v);
+                return Some(env.get(&pk).cloned().unwrap_or_else(|| Term::Var(pk)));
+            }
+            let rt = expr_to_term(receiver, env, old_env, result_term)?;
+            Some(Term::Var(format!("{}#p0", rt)))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method == "unwrap_err" && args.is_empty() => {
+            if matches!(receiver.kind, ExprKind::Result) {
+                let pk = "result#p1".to_string();
+                return Some(env.get(&pk).cloned().unwrap_or_else(|| Term::Var(pk)));
+            }
+            if let ExprKind::Var(v) = &receiver.kind {
+                let pk = format!("{}#p1", v);
+                return Some(env.get(&pk).cloned().unwrap_or_else(|| Term::Var(pk)));
+            }
+            let rt = expr_to_term(receiver, env, old_env, result_term)?;
+            Some(Term::Var(format!("{}#p1", rt)))
         }
         ExprKind::Index { base, index } => {
             let it = expr_to_term(index, env, old_env, result_term)?;
@@ -1967,6 +2535,51 @@ fn expr_to_formula(
                 Term::Var(format!("{}#len", rt))
             };
             Some(Formula::Cmp(CmpOp::Eq, len_t, Term::Const(0)))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } if (method == "is_some" || method == "is_ok") && args.is_empty() => {
+            let tag_t = if matches!(receiver.kind, ExprKind::Result) {
+                env.get("result#tag")
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var("result#tag".to_string()))
+            } else if let ExprKind::Var(v) = &receiver.kind {
+                let tk = format!("{}#tag", v);
+                env.get(&tk).cloned().unwrap_or_else(|| Term::Var(tk))
+            } else {
+                let rt = expr_to_term(receiver, env, old_env, result_term)?;
+                Term::Var(format!("{}#tag", rt))
+            };
+            Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(1)))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } if (method == "is_none" || method == "is_err") && args.is_empty() => {
+            let tag_t = if matches!(receiver.kind, ExprKind::Result) {
+                env.get("result#tag")
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var("result#tag".to_string()))
+            } else if let ExprKind::Var(v) = &receiver.kind {
+                let tk = format!("{}#tag", v);
+                env.get(&tk).cloned().unwrap_or_else(|| Term::Var(tk))
+            } else {
+                let rt = expr_to_term(receiver, env, old_env, result_term)?;
+                Term::Var(format!("{}#tag", rt))
+            };
+            Some(Formula::Cmp(CmpOp::Eq, tag_t, Term::Const(0)))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method == "contains" && args.len() == 1 => {
+            let mname = extract_root_var(receiver)?;
+            let ksym = map_key_sym(&args[0]);
+            Some(Formula::BoolVar(format!("{}#has({})", mname, ksym)))
         }
         ExprKind::Unary {
             op: UnaryOp::Not,
@@ -2045,6 +2658,14 @@ fn expr_mentions_var_outside_old(expr: &Expr, target: &str) -> bool {
     }
 }
 
+fn map_key_sym(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::StrLit(s) => format!("\"{}\"", s),
+        ExprKind::Var(v) => v.clone(),
+        _ => "key".to_string(),
+    }
+}
+
 fn collect_modified_vars_block(block: &Block, out: &mut HashSet<String>) {
     for stmt in &block.stmts {
         match stmt {
@@ -2091,6 +2712,8 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
                 || method == "pop"
                 || method == "push_byte"
                 || method == "push_str"
+                || method == "alloc"
+                || method == "insert"
             {
                 if let Some(v) = extract_root_var(receiver) {
                     out.insert(v);

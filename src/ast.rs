@@ -61,9 +61,12 @@ pub struct Param {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Effect {
     IoStdout,
+    IoStderr,
     IoStdin,
     IoFs,
     Alloc,
+    Env,
+    Exit,
     Diverge,
     Panic,
 }
@@ -72,9 +75,12 @@ impl Effect {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "io::stdout" => Some(Effect::IoStdout),
+            "io::stderr" => Some(Effect::IoStderr),
             "io::stdin" => Some(Effect::IoStdin),
             "io::fs" => Some(Effect::IoFs),
             "alloc" => Some(Effect::Alloc),
+            "env" => Some(Effect::Env),
+            "exit" => Some(Effect::Exit),
             "diverge" => Some(Effect::Diverge),
             "panic" => Some(Effect::Panic),
             _ => None,
@@ -86,9 +92,12 @@ impl fmt::Display for Effect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Effect::IoStdout => write!(f, "io::stdout"),
+            Effect::IoStderr => write!(f, "io::stderr"),
             Effect::IoStdin => write!(f, "io::stdin"),
             Effect::IoFs => write!(f, "io::fs"),
             Effect::Alloc => write!(f, "alloc"),
+            Effect::Env => write!(f, "env"),
+            Effect::Exit => write!(f, "exit"),
             Effect::Diverge => write!(f, "diverge"),
             Effect::Panic => write!(f, "panic"),
         }
@@ -112,6 +121,10 @@ pub enum Type {
     Slice(Box<Type>),
     Array(Box<Type>, usize),
     Vec(Box<Type>),
+    Option(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    Arena(Box<Type>),
+    Map(Box<Type>),
     Struct(String),
     Enum(String),
 }
@@ -151,7 +164,14 @@ impl Type {
             | Type::Slice(_) => true,
             Type::MutRef(_) => false,
             Type::Array(inner, _) => inner.is_copy(),
-            Type::Vec(_) | Type::String | Type::Enum(_) | Type::Struct(_) => false,
+            Type::Vec(_)
+            | Type::Option(_)
+            | Type::Result(_, _)
+            | Type::Arena(_)
+            | Type::Map(_)
+            | Type::String
+            | Type::Enum(_)
+            | Type::Struct(_) => false,
         }
     }
 
@@ -181,6 +201,10 @@ impl fmt::Display for Type {
             Type::Slice(t) => write!(f, "&[{}]", t),
             Type::Array(t, n) => write!(f, "[{}; {}]", t, n),
             Type::Vec(t) => write!(f, "Vec<{}>", t),
+            Type::Option(t) => write!(f, "Option<{}>", t),
+            Type::Result(t, e) => write!(f, "Result<{}, {}>", t, e),
+            Type::Arena(t) => write!(f, "Arena<{}>", t),
+            Type::Map(v) => write!(f, "Map<{}>", v),
             Type::Struct(s) => write!(f, "{}", s),
             Type::Enum(e) => write!(f, "{}", e),
         }
@@ -318,6 +342,19 @@ pub enum ExprKind {
     VecNew,
     StringNew,
     StringFrom(Box<Expr>),
+    OptSome(Box<Expr>),
+    OptNone,
+    ResOk(Box<Expr>),
+    ResErr(Box<Expr>),
+    ArenaNew,
+    MapNew,
+    FsReadToString(Box<Expr>),
+    FsWrite {
+        path: Box<Expr>,
+        content: Box<Expr>,
+    },
+    EnvArgs,
+    ProcessExit(Box<Expr>),
     Cast {
         expr: Box<Expr>,
         ty: Type,
@@ -346,6 +383,10 @@ pub enum Pattern {
     Wildcard,
     IntLit(i128),
     BoolLit(bool),
+    OptSome(String),
+    OptNone,
+    ResOk(String),
+    ResErr(String),
     EnumVariant {
         enum_name: String,
         variant: String,

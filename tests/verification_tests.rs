@@ -537,3 +537,175 @@ fn verifies_result_field_in_ensures() {
     "#;
     compile_and_verify(src).expect("result.field postcondition must verify");
 }
+
+#[test]
+fn verifies_and_runs_compiler_plumbing() {
+    let src = include_str!("../examples/compiler_plumbing.oath");
+    let (prog, report) = compile_and_verify(src).expect("compiler_plumbing.oath must verify");
+    assert_eq!(report.certificates.len(), 2);
+    run_program(&prog).expect("compiler_plumbing.oath must execute cleanly");
+    let _ = std::fs::remove_file("/tmp/oath_m2_demo.txt");
+    let rust = emit_rust(&prog);
+    assert!(rust.contains("BTreeMap"));
+    assert!(rust.contains("std::fs::write"));
+    assert!(rust.contains("std::fs::read_to_string"));
+}
+
+#[test]
+fn verifies_and_rejects_option_unwrap_and_match() {
+    let ok_src = r#"
+        fn safe_unwrap(x: u64) -> u64
+            requires { x <= 50 }
+            ensures { result == x + 1 }
+        {
+            let opt: Option<u64> = Some(x + 1);
+            opt.unwrap()
+        }
+    "#;
+    compile_and_verify(ok_src).expect("proven Some unwrap must verify");
+
+    let bad_unwrap = r#"
+        fn bad_opt(opt: Option<u64>) -> u64
+            ensures { result <= 100 }
+        {
+            opt.unwrap()
+        }
+    "#;
+    let err = compile_and_verify(bad_unwrap).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let non_exh = r#"
+        fn bad_match(opt: Option<u64>) -> u64
+            ensures { result <= 100 }
+        {
+            match opt {
+                Some(v) => v,
+            }
+        }
+    "#;
+    let err2 = compile_and_verify(non_exh).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::TypeError));
+}
+
+#[test]
+fn verifies_and_rejects_result_unwrap_and_match() {
+    let ok_src = r#"
+        fn handle_res(r: Result<u64, String>) -> u64
+            ensures { result <= 100 }
+        {
+            match r {
+                Ok(v) => if v <= 100 { v } else { 100 },
+                Err(e) => 0,
+            }
+        }
+    "#;
+    compile_and_verify(ok_src).expect("exhaustive Result match must verify");
+
+    let bad_unwrap = r#"
+        fn bad_res(r: Result<u64, String>) -> u64
+            ensures { result <= 100 }
+        {
+            r.unwrap()
+        }
+    "#;
+    let err = compile_and_verify(bad_unwrap).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let non_exh = r#"
+        fn bad_res_match(r: Result<u64, String>) -> u64
+            ensures { result <= 100 }
+        {
+            match r {
+                Ok(v) => v,
+            }
+        }
+    "#;
+    let err2 = compile_and_verify(non_exh).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::TypeError));
+}
+
+#[test]
+fn verifies_and_rejects_arena_and_map_safety() {
+    let bad_arena_oob = r#"
+        fn bad_get() -> u64
+            does [alloc]
+            ensures { result <= 10 }
+        {
+            let mut a: Arena<u64> = Arena::new();
+            a.alloc(5);
+            a.get(1)
+        }
+    "#;
+    let err = compile_and_verify(bad_arena_oob).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let no_alloc_arena = r#"
+        fn sneaky_arena() -> usize
+            ensures { result == 0 }
+        {
+            let mut a: Arena<u64> = Arena::new();
+            a.alloc(1)
+        }
+    "#;
+    let err2 = compile_and_verify(no_alloc_arena).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::EffectError));
+
+    let bad_map_unwrap = r#"
+        fn missing_key() -> u64
+            ensures { result <= 10 }
+        {
+            let m: Map<u64> = Map::new();
+            let o: Option<u64> = m.get("nope");
+            o.unwrap()
+        }
+    "#;
+    let err3 = compile_and_verify(bad_map_unwrap).unwrap_err();
+    assert!(err3.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let no_alloc_map = r#"
+        fn sneaky_map()
+        {
+            let mut m: Map<u64> = Map::new();
+            m.insert("k", 1);
+        }
+    "#;
+    let err4 = compile_and_verify(no_alloc_map).unwrap_err();
+    assert!(err4.iter().any(|d| d.kind == DiagKind::EffectError));
+}
+
+#[test]
+fn rejects_undeclared_system_effects() {
+    let err_stderr = compile_and_verify(r#"fn f() { eprintln("oops"); }"#).unwrap_err();
+    assert!(err_stderr.iter().any(|d| d.kind == DiagKind::EffectError));
+
+    let err_fs = compile_and_verify(
+        r#"
+        fn f() -> u64
+            does [alloc]
+            ensures { result <= 1 }
+        {
+            let r: Result<String, String> = fs::read_to_string("/tmp/nope");
+            if r.is_ok() { 1 } else { 0 }
+        }
+        "#,
+    )
+    .unwrap_err();
+    assert!(err_fs.iter().any(|d| d.kind == DiagKind::EffectError));
+
+    let err_env = compile_and_verify(
+        r#"
+        fn f() -> usize
+            does [alloc]
+            ensures { result <= 100 }
+        {
+            let a: Vec<String> = env::args();
+            a.len()
+        }
+        "#,
+    )
+    .unwrap_err();
+    assert!(err_env.iter().any(|d| d.kind == DiagKind::EffectError));
+
+    let err_exit = compile_and_verify(r#"fn f() { process::exit(0); }"#).unwrap_err();
+    assert!(err_exit.iter().any(|d| d.kind == DiagKind::EffectError));
+}
