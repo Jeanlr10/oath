@@ -1,0 +1,13 @@
+[package]
+name = "oath"
+version = "0.1.0"
+edition = "2024"
+description = "Oath: A Rust-like verified programming language where agents can promise no less than what a function needs and does."
+
+[[bin]]
+name = "oathc"
+path = "src/main.rs"
+
+[lib]
+name = "oath"
+path = "src/lib.rs"

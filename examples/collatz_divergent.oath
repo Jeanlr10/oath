@@ -1,0 +1,33 @@
+// Collatz Steps with Explicit `does [diverge]` in Oath
+// Demonstrates:
+// - Unbounded `while` loop requires explicit `does [diverge]`
+// - Even when `diverge` is declared, Oath STILL proves overflow-freedom,
+//   division-by-zero safety, and non-trivial `ensures`!
+
+fn collatz_bounded_steps(start: u64) -> u64
+    does [diverge]
+    requires { start >= 1 && start <= 1000000 }
+    ensures { result <= 10000 }
+{
+    let mut n: u64 = start;
+    let mut steps: u64 = 0;
+    while n > 1 && steps < 10000 && n <= 1000000000
+        invariant { n >= 1 && steps <= 10000 }
+    {
+        if n % 2 == 0 {
+            n = n / 2;
+        } else {
+            n = 3 * n + 1;
+        }
+        steps = steps + 1;
+    }
+    steps
+}
+
+fn main()
+    does [diverge, io::stdout]
+{
+    let s = collatz_bounded_steps(27);
+    println("collatz steps(27) =");
+    println(s);
+}

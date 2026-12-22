@@ -1,0 +1,660 @@
+use crate::ast::*;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    Int(i128),
+    Str(String),
+    Array(Vec<Value>),
+    Struct {
+        name: String,
+        fields: BTreeMap<String, Value>,
+    },
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Unit => write!(f, "()"),
+            Value::Bool(b) => write!(f, "{}", b),
+            Value::Int(n) => write!(f, "{}", n),
+            Value::Str(s) => write!(f, "{}", s),
+            Value::Array(elems) => {
+                write!(f, "[")?;
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "]")
+            }
+            Value::Struct { name, fields } => {
+                write!(f, "{} {{ ", name)?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, " }}")
+            }
+        }
+    }
+}
+
+enum EvalFlow {
+    Return(Value),
+    Err(String),
+}
+
+impl From<String> for EvalFlow {
+    fn from(s: String) -> Self {
+        EvalFlow::Err(s)
+    }
+}
+
+struct Env {
+    scopes: Vec<HashMap<String, Value>>,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self {
+            scopes: vec![HashMap::new()],
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn define(&mut self, name: String, val: Value) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, val);
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.get_mut(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_root(&self, name: &str) -> Option<&Value> {
+        self.scopes.first().and_then(|s| s.get(name))
+    }
+}
+
+struct Interpreter<'a> {
+    functions: HashMap<&'a str, &'a FnDef>,
+}
+
+impl<'a> Interpreter<'a> {
+    fn new(prog: &'a Program) -> Self {
+        let mut functions = HashMap::new();
+        for f in &prog.functions {
+            functions.insert(f.name.as_str(), f);
+        }
+        Self { functions }
+    }
+
+    fn call_fn(&self, fn_name: &str, args: &mut [Value]) -> Result<Value, String> {
+        let f = *self
+            .functions
+            .get(fn_name)
+            .ok_or_else(|| format!("undefined function `{}`", fn_name))?;
+
+        if args.len() != f.params.len() {
+            return Err(format!(
+                "function `{}` expects {} arguments, got {}",
+                fn_name,
+                f.params.len(),
+                args.len()
+            ));
+        }
+
+        let mut env = Env::new();
+        for (param, val) in f.params.iter().zip(args.iter()) {
+            env.define(param.name.clone(), val.clone());
+        }
+
+        let result = match self.eval_block(&f.body, &mut env) {
+            Ok(v) => Ok(v),
+            Err(EvalFlow::Return(v)) => Ok(v),
+            Err(EvalFlow::Err(e)) => Err(e),
+        };
+
+        // Propagate `&mut` parameter mutations back to the caller regardless of
+        // whether the function exited via tail expression or early `return`.
+        if result.is_ok() {
+            for (i, param) in f.params.iter().enumerate() {
+                if matches!(param.ty, Type::MutRef(_)) {
+                    if let Some(updated) = env.get_root(&param.name) {
+                        args[i] = updated.clone();
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    fn eval_block(&self, block: &Block, env: &mut Env) -> Result<Value, EvalFlow> {
+        env.push_scope();
+        for stmt in &block.stmts {
+            if let Err(flow) = self.eval_stmt(stmt, env) {
+                env.pop_scope();
+                return Err(flow);
+            }
+        }
+        let val = match &block.tail {
+            Some(tail) => match self.eval_expr(tail, env) {
+                Ok(v) => v,
+                Err(flow) => {
+                    env.pop_scope();
+                    return Err(flow);
+                }
+            },
+            None => Value::Unit,
+        };
+        env.pop_scope();
+        Ok(val)
+    }
+
+    fn eval_stmt(&self, stmt: &Stmt, env: &mut Env) -> Result<(), EvalFlow> {
+        match stmt {
+            Stmt::Let { name, init, .. } => {
+                let val = self.eval_expr(init, env)?;
+                env.define(name.clone(), val);
+                Ok(())
+            }
+            Stmt::Assign { target, value, .. } => {
+                let val = self.eval_expr(value, env)?;
+                match target {
+                    AssignTarget::Var(name, _) => {
+                        let slot = env
+                            .get_mut(name)
+                            .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", name)))?;
+                        *slot = val;
+                    }
+                    AssignTarget::Field { base, field, .. } => {
+                        let slot = env
+                            .get_mut(base)
+                            .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", base)))?;
+                        match slot {
+                            Value::Struct { name, fields } => {
+                                if let Some(fval) = fields.get_mut(field) {
+                                    *fval = val;
+                                } else {
+                                    return Err(EvalFlow::Err(format!(
+                                        "struct `{}` has no field `{}`",
+                                        name, field
+                                    )));
+                                }
+                            }
+                            other => {
+                                return Err(EvalFlow::Err(format!(
+                                    "cannot assign field `{}` on non-struct value `{}`",
+                                    field, other
+                                )));
+                            }
+                        }
+                    }
+                    AssignTarget::Index { base, index, .. } => {
+                        let idx_val = self.eval_expr(index, env)?;
+                        let idx = expect_int(&idx_val, "array index")?;
+                        let slot = env
+                            .get_mut(base)
+                            .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", base)))?;
+                        match slot {
+                            Value::Array(elems) => {
+                                if idx < 0 || (idx as usize) >= elems.len() {
+                                    return Err(EvalFlow::Err(format!(
+                                        "index out of bounds: index {} for length {}",
+                                        idx,
+                                        elems.len()
+                                    )));
+                                }
+                                elems[idx as usize] = val;
+                            }
+                            other => {
+                                return Err(EvalFlow::Err(format!(
+                                    "cannot index into non-array value `{}`",
+                                    other
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Stmt::While { cond, body, .. } => {
+                loop {
+                    let c = self.eval_expr(cond, env)?;
+                    if !expect_bool(&c, "while condition")? {
+                        break;
+                    }
+                    self.eval_block(body, env)?;
+                }
+                Ok(())
+            }
+            Stmt::Assert { expr, .. } => {
+                let v = self.eval_expr(expr, env)?;
+                if !expect_bool(&v, "assert")? {
+                    return Err(EvalFlow::Err("assertion failed".to_string()));
+                }
+                Ok(())
+            }
+            Stmt::Return { value, .. } => {
+                let v = match value {
+                    Some(e) => self.eval_expr(e, env)?,
+                    None => Value::Unit,
+                };
+                Err(EvalFlow::Return(v))
+            }
+            Stmt::Expr { expr, .. } => {
+                self.eval_expr(expr, env)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_expr(&self, expr: &Expr, env: &mut Env) -> Result<Value, EvalFlow> {
+        match &expr.kind {
+            ExprKind::IntLit(n) => Ok(Value::Int(*n)),
+            ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
+            ExprKind::StrLit(s) => Ok(Value::Str(s.clone())),
+            ExprKind::UnitLit => Ok(Value::Unit),
+            ExprKind::Var(name) => env
+                .get(name)
+                .cloned()
+                .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", name))),
+            ExprKind::Result => Err(EvalFlow::Err(
+                "`result` cannot be evaluated at runtime".to_string(),
+            )),
+            ExprKind::Old(_) => Err(EvalFlow::Err(
+                "`old(...)` cannot be evaluated at runtime".to_string(),
+            )),
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Neg => {
+                    let v = self.eval_expr(inner, env)?;
+                    let n = expect_int(&v, "unary `-`")?;
+                    n.checked_neg()
+                        .map(Value::Int)
+                        .ok_or_else(|| EvalFlow::Err("integer overflow in negation".to_string()))
+                }
+                UnaryOp::Not => {
+                    let v = self.eval_expr(inner, env)?;
+                    let b = expect_bool(&v, "unary `!`")?;
+                    Ok(Value::Bool(!b))
+                }
+                UnaryOp::Ref | UnaryOp::MutRef | UnaryOp::Deref => self.eval_expr(inner, env),
+            },
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::And => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    if !expect_bool(&lv, "`&&`")? {
+                        return Ok(Value::Bool(false));
+                    }
+                    let rv = self.eval_expr(rhs, env)?;
+                    Ok(Value::Bool(expect_bool(&rv, "`&&`")?))
+                }
+                BinOp::Or => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    if expect_bool(&lv, "`||`")? {
+                        return Ok(Value::Bool(true));
+                    }
+                    let rv = self.eval_expr(rhs, env)?;
+                    Ok(Value::Bool(expect_bool(&rv, "`||`")?))
+                }
+                BinOp::Implies => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    if !expect_bool(&lv, "`==>`")? {
+                        return Ok(Value::Bool(true));
+                    }
+                    let rv = self.eval_expr(rhs, env)?;
+                    Ok(Value::Bool(expect_bool(&rv, "`==>`")?))
+                }
+                BinOp::Eq => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    let rv = self.eval_expr(rhs, env)?;
+                    Ok(Value::Bool(lv == rv))
+                }
+                BinOp::Ne => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    let rv = self.eval_expr(rhs, env)?;
+                    Ok(Value::Bool(lv != rv))
+                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge => {
+                    let lv = self.eval_expr(lhs, env)?;
+                    let rv = self.eval_expr(rhs, env)?;
+                    let a = expect_int(&lv, &format!("`{}`", op))?;
+                    let b = expect_int(&rv, &format!("`{}`", op))?;
+                    match op {
+                        BinOp::Add => a
+                            .checked_add(b)
+                            .map(Value::Int)
+                            .ok_or_else(|| EvalFlow::Err("integer overflow in `+`".to_string())),
+                        BinOp::Sub => a
+                            .checked_sub(b)
+                            .map(Value::Int)
+                            .ok_or_else(|| EvalFlow::Err("integer overflow in `-`".to_string())),
+                        BinOp::Mul => a
+                            .checked_mul(b)
+                            .map(Value::Int)
+                            .ok_or_else(|| EvalFlow::Err("integer overflow in `*`".to_string())),
+                        BinOp::Div => {
+                            if b == 0 {
+                                return Err(EvalFlow::Err("division by zero".to_string()));
+                            }
+                            a.checked_div(b)
+                                .map(Value::Int)
+                                .ok_or_else(|| EvalFlow::Err("integer overflow in `/`".to_string()))
+                        }
+                        BinOp::Mod => {
+                            if b == 0 {
+                                return Err(EvalFlow::Err("modulo by zero".to_string()));
+                            }
+                            a.checked_rem(b)
+                                .map(Value::Int)
+                                .ok_or_else(|| EvalFlow::Err("integer overflow in `%`".to_string()))
+                        }
+                        BinOp::Lt => Ok(Value::Bool(a < b)),
+                        BinOp::Le => Ok(Value::Bool(a <= b)),
+                        BinOp::Gt => Ok(Value::Bool(a > b)),
+                        BinOp::Ge => Ok(Value::Bool(a >= b)),
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let c = self.eval_expr(cond, env)?;
+                if expect_bool(&c, "if condition")? {
+                    self.eval_block(then_block, env)
+                } else if let Some(eb) = else_block {
+                    self.eval_block(eb, env)
+                } else {
+                    Ok(Value::Unit)
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if callee == "println" {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(self.eval_expr(a, env)?);
+                    }
+                    if vals.is_empty() {
+                        println!();
+                    } else {
+                        let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                        println!("{}", rendered.join(" "));
+                    }
+                    return Ok(Value::Unit);
+                }
+                if callee == "panic" {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(self.eval_expr(a, env)?);
+                    }
+                    let msg = if vals.is_empty() {
+                        "panic".to_string()
+                    } else {
+                        let rendered: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                        format!("panic: {}", rendered.join(" "))
+                    };
+                    return Err(EvalFlow::Err(msg));
+                }
+
+                let callee_fn = *self
+                    .functions
+                    .get(callee.as_str())
+                    .ok_or_else(|| EvalFlow::Err(format!("undefined function `{}`", callee)))?;
+
+                let mut arg_vals = Vec::with_capacity(args.len());
+                let mut mut_targets: Vec<Option<String>> = Vec::with_capacity(args.len());
+
+                for (i, arg) in args.iter().enumerate() {
+                    let is_mut_param = callee_fn
+                        .params
+                        .get(i)
+                        .map(|p| matches!(p.ty, Type::MutRef(_)))
+                        .unwrap_or(false);
+
+                    let target_var = if is_mut_param {
+                        match &arg.kind {
+                            ExprKind::Unary {
+                                op: UnaryOp::MutRef,
+                                expr: inner,
+                            } => match &inner.kind {
+                                ExprKind::Var(v) => Some(v.clone()),
+                                _ => None,
+                            },
+                            ExprKind::Var(v) => Some(v.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    arg_vals.push(self.eval_expr(arg, env)?);
+                    mut_targets.push(target_var);
+                }
+
+                let ret = self
+                    .call_fn(callee, &mut arg_vals)
+                    .map_err(EvalFlow::Err)?;
+
+                // Write back updated values for any `&mut` arguments
+                for (target, updated_val) in mut_targets.into_iter().zip(arg_vals.into_iter()) {
+                    if let Some(var_name) = target {
+                        if let Some(slot) = env.get_mut(&var_name) {
+                            *slot = updated_val;
+                        }
+                    }
+                }
+
+                Ok(ret)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if method == "push" && args.len() == 1 {
+                    let val = self.eval_expr(&args[0], env)?;
+                    let vname = match &receiver.kind {
+                        ExprKind::Var(v) => v.clone(),
+                        _ => {
+                            return Err(EvalFlow::Err(
+                                "`push` receiver must be a variable".to_string(),
+                            ));
+                        }
+                    };
+                    let slot = env
+                        .get_mut(&vname)
+                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+                    match slot {
+                        Value::Array(elems) => {
+                            elems.push(val);
+                            return Ok(Value::Unit);
+                        }
+                        other => {
+                            return Err(EvalFlow::Err(format!(
+                                "value `{}` has no method `push`",
+                                other
+                            )));
+                        }
+                    }
+                }
+                if method == "pop" && args.is_empty() {
+                    let vname = match &receiver.kind {
+                        ExprKind::Var(v) => v.clone(),
+                        _ => {
+                            return Err(EvalFlow::Err(
+                                "`pop` receiver must be a variable".to_string(),
+                            ));
+                        }
+                    };
+                    let slot = env
+                        .get_mut(&vname)
+                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+                    match slot {
+                        Value::Array(elems) => {
+                            return elems
+                                .pop()
+                                .ok_or_else(|| EvalFlow::Err("pop on empty Vec".to_string()));
+                        }
+                        other => {
+                            return Err(EvalFlow::Err(format!(
+                                "value `{}` has no method `pop`",
+                                other
+                            )));
+                        }
+                    }
+                }
+                let recv = self.eval_expr(receiver, env)?;
+                if method == "len" && args.is_empty() {
+                    match recv {
+                        Value::Array(elems) => Ok(Value::Int(elems.len() as i128)),
+                        Value::Str(s) => Ok(Value::Int(s.len() as i128)),
+                        other => Err(EvalFlow::Err(format!(
+                            "value `{}` has no method `len`",
+                            other
+                        ))),
+                    }
+                } else if method == "is_empty" && args.is_empty() {
+                    match recv {
+                        Value::Array(elems) => Ok(Value::Bool(elems.is_empty())),
+                        Value::Str(s) => Ok(Value::Bool(s.is_empty())),
+                        other => Err(EvalFlow::Err(format!(
+                            "value `{}` has no method `is_empty`",
+                            other
+                        ))),
+                    }
+                } else {
+                    Err(EvalFlow::Err(format!(
+                        "unknown method `{}` on `{}`",
+                        method, recv
+                    )))
+                }
+            }
+            ExprKind::Field { base, field } => {
+                let b = self.eval_expr(base, env)?;
+                match b {
+                    Value::Struct { name, fields } => fields.get(field).cloned().ok_or_else(|| {
+                        EvalFlow::Err(format!("struct `{}` has no field `{}`", name, field))
+                    }),
+                    other => Err(EvalFlow::Err(format!(
+                        "cannot access field `{}` on non-struct value `{}`",
+                        field, other
+                    ))),
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let b = self.eval_expr(base, env)?;
+                let idx_val = self.eval_expr(index, env)?;
+                let idx = expect_int(&idx_val, "array index")?;
+                match b {
+                    Value::Array(elems) => {
+                        if idx < 0 || (idx as usize) >= elems.len() {
+                            return Err(EvalFlow::Err(format!(
+                                "index out of bounds: index {} for length {}",
+                                idx,
+                                elems.len()
+                            )));
+                        }
+                        Ok(elems[idx as usize].clone())
+                    }
+                    other => Err(EvalFlow::Err(format!(
+                        "cannot index into non-array value `{}`",
+                        other
+                    ))),
+                }
+            }
+            ExprKind::StructInit { name, fields } => {
+                let mut map = BTreeMap::new();
+                for (fname, fexpr) in fields {
+                    let fval = self.eval_expr(fexpr, env)?;
+                    map.insert(fname.clone(), fval);
+                }
+                Ok(Value::Struct {
+                    name: name.clone(),
+                    fields: map,
+                })
+            }
+            ExprKind::ArrayLit(elems) => {
+                let mut vals = Vec::with_capacity(elems.len());
+                for e in elems {
+                    vals.push(self.eval_expr(e, env)?);
+                }
+                Ok(Value::Array(vals))
+            }
+            ExprKind::VecNew => Ok(Value::Array(Vec::new())),
+            ExprKind::Block(b) => self.eval_block(b, env),
+        }
+    }
+}
+
+fn expect_int(v: &Value, ctx: &str) -> Result<i128, EvalFlow> {
+    match v {
+        Value::Int(n) => Ok(*n),
+        other => Err(EvalFlow::Err(format!(
+            "expected integer in {}, found `{}`",
+            ctx, other
+        ))),
+    }
+}
+
+fn expect_bool(v: &Value, ctx: &str) -> Result<bool, EvalFlow> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        other => Err(EvalFlow::Err(format!(
+            "expected bool in {}, found `{}`",
+            ctx, other
+        ))),
+    }
+}
+
+pub fn eval_fn(prog: &Program, fn_name: &str, mut args: Vec<Value>) -> Result<Value, String> {
+    let interp = Interpreter::new(prog);
+    interp.call_fn(fn_name, &mut args)
+}
+
+pub fn run_program(prog: &Program) -> Result<Value, String> {
+    if !prog.functions.iter().any(|f| f.name == "main") {
+        return Err("no `main` function found in program".to_string());
+    }
+    eval_fn(prog, "main", Vec::new())
+}

@@ -1,0 +1,51 @@
+// Verified Bank Account in Oath
+// Demonstrates:
+// - Struct invariants enforced on construction and `&mut` exit
+// - Exact `&mut` postconditions with `old(...)`
+// - Overflow-free arithmetic proved at compile time
+// - Exact effect accounting: helpers are pure & total; `main` declares `does [io::stdout]`
+
+struct Account {
+    balance: u64,
+    limit: u64,
+    invariant { balance <= limit }
+}
+
+fn deposit(acc: &mut Account, amount: u64)
+    requires { amount > 0 && acc.balance + amount <= acc.limit }
+    ensures { acc.balance == old(acc.balance) + amount && acc.limit == old(acc.limit) }
+{
+    acc.balance = acc.balance + amount;
+}
+
+fn withdraw(acc: &mut Account, amount: u64)
+    requires { amount > 0 && amount <= acc.balance }
+    ensures { acc.balance == old(acc.balance) - amount && acc.limit == old(acc.limit) }
+{
+    acc.balance = acc.balance - amount;
+}
+
+fn available_headroom(acc: &Account) -> u64
+    ensures { result == acc.limit - acc.balance }
+{
+    acc.limit - acc.balance
+}
+
+fn main()
+    does [io::stdout]
+{
+    let mut acct = Account { balance: 100, limit: 500 };
+    deposit(&mut acct, 250);
+    assert(acct.balance == 350);
+
+    withdraw(&mut acct, 50);
+    assert(acct.balance == 300);
+
+    let room = available_headroom(&acct);
+    assert(room == 200);
+
+    println("Final balance:");
+    println(acct.balance);
+    println("Remaining headroom:");
+    println(room);
+}

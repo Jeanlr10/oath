@@ -1,0 +1,84 @@
+// Verified Algorithms & Safety Proofs in Oath
+// Demonstrates:
+// - Overflow-free midpoint computation
+// - Division with compile-time non-zero proof
+// - Bounds-checked slice indexing without runtime panic
+// - Loop invariant + termination (`decreases`) proof
+// - Recursive function with termination (`decreases`) proof
+
+fn midpoint(low: u64, high: u64) -> u64
+    requires { low <= high }
+    ensures { low <= result && result <= high }
+{
+    low + (high - low) / 2
+}
+
+fn safe_div_pos(a: u64, b: u64) -> u64
+    requires { b > 0 }
+    ensures { result <= a }
+{
+    a / b
+}
+
+fn get_at(arr: &[u64], idx: usize) -> u64
+    requires { idx < arr.len() }
+    ensures { result == arr[idx] }
+{
+    arr[idx]
+}
+
+fn count_steps(n: u64) -> u64
+    requires { n <= 10000 }
+    ensures { result == n }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n
+        invariant { i <= n && acc == i }
+        decreases { n - i }
+    {
+        acc = acc + 1;
+        i = i + 1;
+    }
+    acc
+}
+
+fn double_recursive(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures { result == 2 * n }
+    decreases { n }
+{
+    if n == 0 {
+        0
+    } else {
+        2 + double_recursive(n - 1)
+    }
+}
+
+fn main()
+    does [io::stdout]
+{
+    let mid = midpoint(10, 20);
+    assert(mid >= 10 && mid <= 20);
+
+    let q = safe_div_pos(100, 4);
+    assert(q <= 100);
+
+    let nums: [u64; 4] = [10, 20, 30, 40];
+    let v = get_at(&nums, 2);
+
+    let s = count_steps(42);
+    assert(s == 42);
+
+    let d = double_recursive(21);
+    assert(d == 42);
+
+    println("midpoint(10, 20) =");
+    println(mid);
+    println("nums[2] =");
+    println(v);
+    println("count_steps(42) =");
+    println(s);
+    println("double_recursive(21) =");
+    println(d);
+}

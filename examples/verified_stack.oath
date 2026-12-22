@@ -1,0 +1,28 @@
+// Verified Growable Stack (`Vec<u64>`) in Oath
+// Demonstrates:
+// - Explicit `does [alloc]` effect required for heap-allocating `Vec::push`
+// - Compile-time proof that `pop()` is only called when `stack.len() > 0`
+// - Exact tracking of `len()`, `is_empty()`, and element indexing
+
+fn stack_demo() -> u64
+    does [alloc]
+    ensures { result == 30 }
+{
+    let mut stack: Vec<u64> = Vec::new();
+    assert(stack.is_empty());
+    stack.push(10);
+    stack.push(20);
+    stack.push(30);
+    assert(stack.len() == 3);
+    let top: u64 = stack.pop();
+    assert(stack.len() == 2);
+    top
+}
+
+fn main()
+    does [alloc, io::stdout]
+{
+    let top = stack_demo();
+    println("Popped top element:");
+    println(top);
+}

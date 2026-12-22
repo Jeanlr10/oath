@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run test suite
+        run: cargo test --locked || cargo test
+      - name: Verify valid examples
+        run: |
+          cargo run -- verify examples/bank_account.oath
+          cargo run -- verify examples/verified_algorithms.oath
+          cargo run -- verify examples/binary_search.oath
+          cargo run -- verify examples/verified_stack.oath
+          cargo run -- verify examples/collatz_divergent.oath
+      - name: Ensure underpromising example is rejected
+        run: |
+          ! cargo run -- verify examples/rejected_underpromise.oath
+      - name: Build native binary from Oath source
+        run: |
+          cargo run -- build examples/binary_search.oath -o /tmp/oath_bsearch
+          /tmp/oath_bsearch

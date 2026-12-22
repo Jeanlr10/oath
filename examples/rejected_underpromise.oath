@@ -1,0 +1,44 @@
+// Example of Underpromising & Unsafe Code Rejected by Oath
+// Every function here tries a shortcut an AI agent might take in a looser language:
+//   1. `no_postcondition`: omits `ensures` on a non-unit return value
+//   2. `vacuous_ensures`: writes `ensures { result >= 0 }` on a `u64` (already guaranteed by the type!)
+//   3. `vacuous_requires`: writes `requires { x > 10 && x < 5 }` (unsatisfiable precondition)
+//   4. `hidden_io`: calls `println` without declaring `does [io::stdout]`
+//   5. `unused_mut`: takes `&mut u64` without mutating it
+//   6. `unchecked_div`: divides by `b` without proving `b != 0`
+
+fn no_postcondition(x: u64) -> u64
+    requires { x < 100 }
+{
+    x + 1
+}
+
+fn vacuous_ensures(x: u64) -> u64
+    requires { x < 100 }
+    ensures { result >= 0 }
+{
+    x + 1
+}
+
+fn vacuous_requires(x: u64) -> u64
+    requires { x > 10 && x < 5 }
+    ensures { result == x }
+{
+    x
+}
+
+fn hidden_io(x: u64) {
+    println(x);
+}
+
+fn unused_mut(x: &mut u64)
+    ensures { *x == old(*x) }
+{
+    let y = *x;
+}
+
+fn unchecked_div(a: u64, b: u64) -> u64
+    ensures { result <= a }
+{
+    a / b
+}
