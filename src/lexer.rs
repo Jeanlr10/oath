@@ -4,6 +4,9 @@ use crate::span::{DiagKind, Diagnostic, Span};
 pub enum TokenKind {
     // Keywords
     Fn,
+    Spec,
+    Forall,
+    In,
     Struct,
     Enum,
     Match,
@@ -45,6 +48,7 @@ pub enum TokenKind {
     Colon,
     ColonColon,
     Dot,
+    DotDot,     // ..
     Arrow,      // ->
     FatArrow,   // =>
     Implies,    // ==>
@@ -62,10 +66,14 @@ pub enum TokenKind {
     Le,
     Gt,
     Ge,
+    Shl,        // <<
+    Shr,        // >>
     AndAnd,
     OrOr,
     Bang,
     Amp,
+    Pipe,       // |
+    Caret,      // ^
 
     Eof,
 }
@@ -184,6 +192,9 @@ impl<'a> Lexer<'a> {
                 let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
                 let kind = match text {
                     "fn" => TokenKind::Fn,
+                    "spec" => TokenKind::Spec,
+                    "forall" => TokenKind::Forall,
+                    "in" => TokenKind::In,
                     "struct" => TokenKind::Struct,
                     "enum" => TokenKind::Enum,
                     "match" => TokenKind::Match,
@@ -217,17 +228,44 @@ impl<'a> Lexer<'a> {
             }
 
             if c.is_ascii_digit() {
-                while let Some(ch) = self.peek() {
-                    if ch.is_ascii_digit() || ch == b'_' {
-                        self.bump();
-                    } else {
-                        break;
+                let (radix, digit_start) = if c == b'0'
+                    && matches!(self.peek_at(1), Some(b'x') | Some(b'X'))
+                {
+                    self.bump();
+                    self.bump();
+                    while let Some(ch) = self.peek() {
+                        if ch.is_ascii_hexdigit() || ch == b'_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
                     }
-                }
-                let raw = std::str::from_utf8(&self.src[start..self.pos])
+                    (16, start + 2)
+                } else if c == b'0' && matches!(self.peek_at(1), Some(b'b') | Some(b'B')) {
+                    self.bump();
+                    self.bump();
+                    while let Some(ch) = self.peek() {
+                        if ch == b'0' || ch == b'1' || ch == b'_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    (2, start + 2)
+                } else {
+                    while let Some(ch) = self.peek() {
+                        if ch.is_ascii_digit() || ch == b'_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    (10, start)
+                };
+                let raw = std::str::from_utf8(&self.src[digit_start..self.pos])
                     .unwrap()
                     .replace('_', "");
-                let val: i128 = raw.parse().map_err(|_| {
+                let val: i128 = i128::from_str_radix(&raw, radix).map_err(|_| {
                     Diagnostic::new(
                         DiagKind::ParseError,
                         Span::new(start, self.pos, line, col),
@@ -306,9 +344,21 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Le
                 }
+                (b'<', Some(b'<')) => {
+                    self.bump();
+                    TokenKind::Shl
+                }
                 (b'>', Some(b'=')) => {
                     self.bump();
                     TokenKind::Ge
+                }
+                (b'>', Some(b'>')) => {
+                    self.bump();
+                    TokenKind::Shr
+                }
+                (b'.', Some(b'.')) => {
+                    self.bump();
+                    TokenKind::DotDot
                 }
                 (b'&', Some(b'&')) => {
                     self.bump();
@@ -346,6 +396,8 @@ impl<'a> Lexer<'a> {
                 (b'>', _) => TokenKind::Gt,
                 (b'!', _) => TokenKind::Bang,
                 (b'&', _) => TokenKind::Amp,
+                (b'|', _) => TokenKind::Pipe,
+                (b'^', _) => TokenKind::Caret,
                 _ => {
                     return Err(Diagnostic::new(
                         DiagKind::ParseError,

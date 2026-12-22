@@ -1,0 +1,69 @@
+// Milestone 3 Showcase: Verified x86-64 Machine Code Encoding & Quantified Proofs
+// Demonstrates:
+// - `spec fn` pure specification helpers erased at runtime
+// - Hex (`0x48`, `0xC7`, `0xC0`, `0xFF`) and binary (`0b11`) literals
+// - Bitwise & shift operators (`<<`, `>>`, `&`, `|`, `^`) with compile-time
+//   shift-range and left-shift overflow proofs
+// - Bounded universal quantifier `forall i in 0..arr.len() { arr[i] <= 1000 }`
+
+spec fn is_reg(r: u8) -> bool {
+    r < 8
+}
+
+spec fn is_mod(m: u8) -> bool {
+    m < 4
+}
+
+fn encode_modrm(mode: u8, reg: u8, rm: u8) -> u8
+    requires { is_mod(mode) && is_reg(reg) && is_reg(rm) }
+    ensures { result == ((mode << 6) | (reg << 3) | rm) }
+{
+    (mode << 6) | (reg << 3) | rm
+}
+
+fn emit_mov_r64_imm32(buf: &mut Vec<u8>, dst: u8, imm: u32)
+    does [alloc]
+    requires { is_reg(dst) && buf.len() <= 1000000 }
+    ensures { buf.len() == old(buf.len()) + 7 }
+{
+    buf.push(0x48); // REX.W
+    buf.push(0xC7); // MOV r/m64, imm32
+    let modrm: u8 = encode_modrm(0b11, 0, dst);
+    buf.push(modrm);
+    buf.push((imm & 0xFF) as u8);
+    buf.push(((imm >> 8) & 0xFF) as u8);
+    buf.push(((imm >> 16) & 0xFF) as u8);
+    buf.push(((imm >> 24) & 0xFF) as u8);
+}
+
+fn sum_bounded_slice(arr: &[u64]) -> u64
+    requires { arr.len() <= 100 && forall i in 0..arr.len() { arr[i] <= 1000 } }
+    ensures { result <= 100000 }
+{
+    let mut i: usize = 0;
+    let mut acc: u64 = 0;
+    while i < arr.len()
+        invariant { i <= arr.len() && acc <= i * 1000 }
+        decreases { arr.len() - i }
+    {
+        acc = acc + arr[i];
+        i = i + 1;
+    }
+    acc
+}
+
+fn main()
+    does [alloc, io::stdout]
+{
+    let mut code: Vec<u8> = Vec::new();
+    emit_mov_r64_imm32(&mut code, 0, 0x0000002A); // mov rax, 42
+    println("Encoded mov rax, 42 length =");
+    println(code.len());
+    println("ModRM byte =");
+    println(code[2]);
+
+    let vals: [u64; 4] = [100, 200, 300, 400];
+    let s: u64 = sum_bounded_slice(&vals);
+    println("sum_bounded_slice =");
+    println(s);
+}

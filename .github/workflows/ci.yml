@@ -24,6 +24,7 @@ jobs:
           cargo run -- verify examples/mini_lexer.oath
           cargo run -- verify examples/modular/main.oath
           cargo run -- verify examples/compiler_plumbing.oath
+          cargo run -- verify examples/x86_encoder_verified.oath
       - name: Ensure underpromising example is rejected
         run: |
           ! cargo run -- verify examples/rejected_underpromise.oath

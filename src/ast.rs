@@ -40,6 +40,7 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone)]
 pub struct FnDef {
+    pub is_spec: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Type,
@@ -145,6 +146,15 @@ impl Type {
             Type::Usize => Some((0, u64::MAX as i128)),
             Type::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
             Type::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
+            _ => None,
+        }
+    }
+
+    pub fn bit_width(&self) -> Option<u32> {
+        match self {
+            Type::U8 => Some(8),
+            Type::U32 | Type::I32 => Some(32),
+            Type::U64 | Type::I64 | Type::Usize => Some(64),
             _ => None,
         }
     }
@@ -368,6 +378,12 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    Forall {
+        var: String,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
     Block(Block),
 }
 
@@ -410,6 +426,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -429,6 +450,11 @@ impl fmt::Display for BinOp {
             BinOp::Mul => write!(f, "*"),
             BinOp::Div => write!(f, "/"),
             BinOp::Mod => write!(f, "%"),
+            BinOp::BitAnd => write!(f, "&"),
+            BinOp::BitOr => write!(f, "|"),
+            BinOp::BitXor => write!(f, "^"),
+            BinOp::Shl => write!(f, "<<"),
+            BinOp::Shr => write!(f, ">>"),
             BinOp::Eq => write!(f, "=="),
             BinOp::Ne => write!(f, "!="),
             BinOp::Lt => write!(f, "<"),

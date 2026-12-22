@@ -10,6 +10,11 @@ pub enum Term {
     Mul(Box<Term>, Box<Term>),
     Div(Box<Term>, Box<Term>),
     Mod(Box<Term>, Box<Term>),
+    BitAnd(Box<Term>, Box<Term>),
+    BitOr(Box<Term>, Box<Term>),
+    BitXor(Box<Term>, Box<Term>),
+    Shl(Box<Term>, Box<Term>),
+    Shr(Box<Term>, Box<Term>),
     Neg(Box<Term>),
 }
 
@@ -81,6 +86,11 @@ impl fmt::Display for Term {
             Term::Mul(a, b) => write!(f, "({} * {})", a, b),
             Term::Div(a, b) => write!(f, "({} / {})", a, b),
             Term::Mod(a, b) => write!(f, "({} % {})", a, b),
+            Term::BitAnd(a, b) => write!(f, "({} & {})", a, b),
+            Term::BitOr(a, b) => write!(f, "({} | {})", a, b),
+            Term::BitXor(a, b) => write!(f, "({} ^ {})", a, b),
+            Term::Shl(a, b) => write!(f, "({} << {})", a, b),
+            Term::Shr(a, b) => write!(f, "({} >> {})", a, b),
             Term::Neg(a) => write!(f, "(-{})", a),
         }
     }
@@ -301,6 +311,29 @@ enum NonLinRelation {
     Mul(String, Term, Term),
     Div(String, Term, Term),
     Mod(String, Term, Term),
+    BitAnd(String, Term, Term),
+    BitOr(String, Term, Term),
+    BitXor(String, Term, Term),
+    Shl(String, Term, Term),
+    Shr(String, Term, Term),
+}
+
+fn const_shift_amt(t: &Term) -> Option<u32> {
+    match t {
+        Term::Const(c) if *c >= 0 && *c <= 62 => Some(*c as u32),
+        _ => None,
+    }
+}
+
+fn bit_mask_upper(v: i128) -> Option<i128> {
+    if v <= 0 {
+        return Some(0);
+    }
+    let bits = 128 - (v as u128).leading_zeros();
+    if bits >= 126 {
+        return None;
+    }
+    Some((1i128 << bits) - 1)
 }
 
 /// Convert a `Term` to a `LinExpr`, abstracting non-linear subterms as fresh variables
@@ -348,6 +381,43 @@ fn linearize_term(term: &Term, nl_rels: &mut Vec<NonLinRelation>) -> LinExpr {
         Term::Mod(a, b) => {
             let name = format!("nl#mod({},{})", a, b);
             nl_rels.push(NonLinRelation::Mod(name.clone(), (**a).clone(), (**b).clone()));
+            LinExpr::from_var(name)
+        }
+        Term::Shl(a, b) => {
+            if let Some(k) = const_shift_amt(b) {
+                let la = linearize_term(a, nl_rels);
+                if let Some(scaled) = la.scale(1i128 << k) {
+                    return scaled;
+                }
+            }
+            let name = format!("nl#shl({},{})", a, b);
+            nl_rels.push(NonLinRelation::Shl(name.clone(), (**a).clone(), (**b).clone()));
+            LinExpr::from_var(name)
+        }
+        Term::Shr(a, b) => {
+            if let Some(k) = const_shift_amt(b) {
+                let divisor = Term::Const(1i128 << k);
+                let name = format!("nl#div({},{})", a, divisor);
+                nl_rels.push(NonLinRelation::Div(name.clone(), (**a).clone(), divisor));
+                return LinExpr::from_var(name);
+            }
+            let name = format!("nl#shr({},{})", a, b);
+            nl_rels.push(NonLinRelation::Shr(name.clone(), (**a).clone(), (**b).clone()));
+            LinExpr::from_var(name)
+        }
+        Term::BitAnd(a, b) => {
+            let name = format!("nl#and({},{})", a, b);
+            nl_rels.push(NonLinRelation::BitAnd(name.clone(), (**a).clone(), (**b).clone()));
+            LinExpr::from_var(name)
+        }
+        Term::BitOr(a, b) => {
+            let name = format!("nl#or({},{})", a, b);
+            nl_rels.push(NonLinRelation::BitOr(name.clone(), (**a).clone(), (**b).clone()));
+            LinExpr::from_var(name)
+        }
+        Term::BitXor(a, b) => {
+            let name = format!("nl#xor({},{})", a, b);
+            nl_rels.push(NonLinRelation::BitXor(name.clone(), (**a).clone(), (**b).clone()));
             LinExpr::from_var(name)
         }
     }
@@ -750,6 +820,73 @@ fn eval_term_bounds(
                 ha.zip(lb).and_then(|(x, y)| x.checked_sub(y)),
             )
         }
+        Term::Mul(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            if let (Some(l1), Some(h1), Some(l2), Some(h2)) = (la, ha, lb, hb) {
+                let p = [
+                    l1.checked_mul(l2),
+                    l1.checked_mul(h2),
+                    h1.checked_mul(l2),
+                    h1.checked_mul(h2),
+                ];
+                if p.iter().all(|x| x.is_some()) {
+                    let vs: Vec<i128> = p.into_iter().map(|x| x.unwrap()).collect();
+                    return (vs.iter().copied().min(), vs.iter().copied().max());
+                }
+            }
+            (None, None)
+        }
+        Term::Div(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            if let (Some(c1), Some(c2)) = (lb, hb) {
+                if c1 == c2 && c1 > 0 && la.map_or(false, |x| x >= 0) {
+                    return (la.map(|x| x / c1), ha.map(|x| x / c1));
+                }
+            }
+            (None, None)
+        }
+        Term::Shl(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            if let Some(k) = const_shift_amt(b) {
+                let f = 1i128 << k;
+                return (la.and_then(|x| x.checked_mul(f)), ha.and_then(|x| x.checked_mul(f)));
+            }
+            (None, None)
+        }
+        Term::Shr(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            if let Some(k) = const_shift_amt(b) {
+                let f = 1i128 << k;
+                if la.map_or(false, |x| x >= 0) {
+                    return (la.map(|x| x / f), ha.map(|x| x / f));
+                }
+            }
+            (None, None)
+        }
+        Term::BitAnd(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            if la.map_or(false, |x| x >= 0) && lb.map_or(false, |x| x >= 0) {
+                let hi = match (ha, hb) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    _ => None,
+                };
+                return (Some(0), hi);
+            }
+            (None, None)
+        }
+        Term::BitOr(a, b) | Term::BitXor(a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            if la.map_or(false, |x| x >= 0) && lb.map_or(false, |x| x >= 0) {
+                let hi = ha.zip(hb).and_then(|(x, y)| bit_mask_upper(x.max(y)));
+                return (Some(0), hi);
+            }
+            (None, None)
+        }
         _ => (None, None),
     }
 }
@@ -875,6 +1012,112 @@ fn add_nonlinear_lemmas(
                     .sub(&lin_b)
                     .and_then(|d| d.add(&LinExpr::from_const(1)))
                 {
+                    ineqs.push(le.tighten_le());
+                }
+            }
+        }
+        NonLinRelation::BitAnd(name, a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            let mut dummy = Vec::new();
+            let lin_a = linearize_term(a, &mut dummy);
+            let lin_b = linearize_term(b, &mut dummy);
+            let a_nonneg = la.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_a, base_ineqs);
+            let b_nonneg = lb.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_b, base_ineqs);
+            if a_nonneg && b_nonneg {
+                if let Some(le) = LinExpr::from_var(name.clone()).scale(-1) {
+                    ineqs.push(le);
+                }
+                if let Some(le) = LinExpr::from_var(name.clone()).sub(&lin_a) {
+                    ineqs.push(le.tighten_le());
+                }
+                if let Some(le) = LinExpr::from_var(name.clone()).sub(&lin_b) {
+                    ineqs.push(le.tighten_le());
+                }
+                if let Some(h) = ha {
+                    if let Some(le) = LinExpr::from_var(name.clone()).sub(&LinExpr::from_const(h)) {
+                        ineqs.push(le);
+                    }
+                }
+                if let Some(h) = hb {
+                    if let Some(le) = LinExpr::from_var(name.clone()).sub(&LinExpr::from_const(h)) {
+                        ineqs.push(le);
+                    }
+                }
+            }
+        }
+        NonLinRelation::BitOr(name, a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            let mut dummy = Vec::new();
+            let lin_a = linearize_term(a, &mut dummy);
+            let lin_b = linearize_term(b, &mut dummy);
+            let a_nonneg = la.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_a, base_ineqs);
+            let b_nonneg = lb.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_b, base_ineqs);
+            if a_nonneg && b_nonneg {
+                if let Some(le) = LinExpr::from_var(name.clone()).scale(-1) {
+                    ineqs.push(le);
+                }
+                // For non-negative operands, a | b >= a and a | b >= b
+                if let Some(le) = lin_a.sub(&LinExpr::from_var(name.clone())) {
+                    ineqs.push(le.tighten_le());
+                }
+                if let Some(le) = lin_b.sub(&LinExpr::from_var(name.clone())) {
+                    ineqs.push(le.tighten_le());
+                }
+                if let (Some(h1), Some(h2)) = (ha, hb) {
+                    if let Some(upper) = bit_mask_upper(h1.max(h2)) {
+                        if let Some(le) =
+                            LinExpr::from_var(name.clone()).sub(&LinExpr::from_const(upper))
+                        {
+                            ineqs.push(le);
+                        }
+                    }
+                }
+            }
+        }
+        NonLinRelation::BitXor(name, a, b) => {
+            let (la, ha) = eval_term_bounds(a, bounds);
+            let (lb, hb) = eval_term_bounds(b, bounds);
+            let mut dummy = Vec::new();
+            let lin_a = linearize_term(a, &mut dummy);
+            let lin_b = linearize_term(b, &mut dummy);
+            let a_nonneg = la.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_a, base_ineqs);
+            let b_nonneg = lb.map_or(false, |x| x >= 0) || is_implied_nonneg(&lin_b, base_ineqs);
+            if a_nonneg && b_nonneg {
+                if let Some(le) = LinExpr::from_var(name.clone()).scale(-1) {
+                    ineqs.push(le);
+                }
+                if let (Some(h1), Some(h2)) = (ha, hb) {
+                    if let Some(upper) = bit_mask_upper(h1.max(h2)) {
+                        if let Some(le) =
+                            LinExpr::from_var(name.clone()).sub(&LinExpr::from_const(upper))
+                        {
+                            ineqs.push(le);
+                        }
+                    }
+                }
+            }
+        }
+        NonLinRelation::Shl(name, a, b) => {
+            let (la, _) = eval_term_bounds(a, bounds);
+            let (lb, _) = eval_term_bounds(b, bounds);
+            if la.map_or(false, |x| x >= 0) && lb.map_or(false, |x| x >= 0) {
+                if let Some(le) = LinExpr::from_var(name.clone()).scale(-1) {
+                    ineqs.push(le);
+                }
+            }
+        }
+        NonLinRelation::Shr(name, a, b) => {
+            let (la, _) = eval_term_bounds(a, bounds);
+            let (lb, _) = eval_term_bounds(b, bounds);
+            let mut dummy = Vec::new();
+            let lin_a = linearize_term(a, &mut dummy);
+            if la.map_or(false, |x| x >= 0) && lb.map_or(false, |x| x >= 0) {
+                if let Some(le) = LinExpr::from_var(name.clone()).scale(-1) {
+                    ineqs.push(le);
+                }
+                if let Some(le) = LinExpr::from_var(name.clone()).sub(&lin_a) {
                     ineqs.push(le.tighten_le());
                 }
             }

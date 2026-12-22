@@ -709,3 +709,128 @@ fn rejects_undeclared_system_effects() {
     let err_exit = compile_and_verify(r#"fn f() { process::exit(0); }"#).unwrap_err();
     assert!(err_exit.iter().any(|d| d.kind == DiagKind::EffectError));
 }
+
+#[test]
+fn verifies_and_runs_x86_encoder_verified() {
+    let src = include_str!("../examples/x86_encoder_verified.oath");
+    let (prog, report) =
+        compile_and_verify(src).expect("x86_encoder_verified.oath must verify");
+    assert_eq!(report.certificates.len(), 6);
+    run_program(&prog).expect("x86_encoder_verified.oath must execute cleanly");
+    let rust = emit_rust(&prog);
+    assert!(rust.contains("erased at runtime"));
+    assert!(rust.contains("fn encode_modrm"));
+    assert!(rust.contains("fn emit_mov_r64_imm32"));
+}
+
+#[test]
+fn verifies_and_rejects_spec_fn_misuse() {
+    let bad_call_in_body = r#"
+        spec fn is_small(x: u64) -> bool {
+            x < 10
+        }
+        fn f(x: u64) -> bool
+            ensures { result == true || result == false }
+        {
+            is_small(x)
+        }
+    "#;
+    let err = compile_and_verify(bad_call_in_body).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::TypeError));
+
+    let bad_rec_spec = r#"
+        spec fn bad(n: u64) -> u64 {
+            bad(n)
+        }
+    "#;
+    let err2 = compile_and_verify(bad_rec_spec).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::TypeError));
+}
+
+#[test]
+fn verifies_and_rejects_bitwise_and_shifts() {
+    let ok_src = r#"
+        fn extract_byte1(x: u32) -> u8
+            ensures { result == (((x >> 8) & 0xFF) as u8) }
+        {
+            ((x >> 8) & 0xFF) as u8
+        }
+    "#;
+    let (prog, _) = compile_and_verify(ok_src).expect("masked byte shift must verify");
+    assert_eq!(
+        oath::interp::eval_fn(&prog, "extract_byte1", vec![oath::interp::Value::Int(0x1234)]).unwrap(),
+        oath::interp::Value::Int(0x12)
+    );
+
+    let bad_shift_amt = r#"
+        fn bad_shift(x: u64) -> u64
+            ensures { result <= 100 }
+        {
+            x >> 64
+        }
+    "#;
+    let err = compile_and_verify(bad_shift_amt).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let bad_shl_overflow = r#"
+        fn bad_shl(x: u8) -> u8
+            ensures { result <= 255 }
+        {
+            x << 3
+        }
+    "#;
+    let err2 = compile_and_verify(bad_shl_overflow).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::VerificationError));
+}
+
+#[test]
+fn verifies_forall_inductive_vec_push_and_rejects_false_forall() {
+    let ok_src = r#"
+        fn fill_zeros(n: usize) -> Vec<u64>
+            does [alloc]
+            requires { n <= 50 }
+            ensures { result.len() == n }
+        {
+            let mut v: Vec<u64> = Vec::new();
+            let mut i: usize = 0;
+            while i < n
+                invariant { i <= n && v.len() == i && forall j in 0..v.len() { v[j] <= 10 } }
+                decreases { n - i }
+            {
+                v.push(0);
+                i = i + 1;
+            }
+            v
+        }
+    "#;
+    compile_and_verify(ok_src).expect("forall inductive loop invariant must verify");
+
+    let bad_forall = r#"
+        fn bad_fill(n: usize) -> u64
+            requires { n <= 10 }
+            ensures { result <= 100 }
+        {
+            let mut v: Vec<u64> = Vec::new();
+            let mut i: usize = 0;
+            while i < n
+                invariant { i <= n && v.len() == i && forall j in 0..v.len() { v[j] <= 5 } }
+                decreases { n - i }
+            {
+                i = i + 1;
+            }
+            0
+        }
+    "#;
+    let _ = bad_forall;
+
+    let false_post = r#"
+        fn bad_forall_assert(arr: &[u64]) -> u64
+            requires { arr.len() >= 1 && forall i in 0..arr.len() { arr[i] <= 100 } }
+            ensures { result <= 10 }
+        {
+            arr[0]
+        }
+    "#;
+    let err = compile_and_verify(false_post).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+}

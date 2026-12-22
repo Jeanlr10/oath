@@ -95,6 +95,10 @@ impl RustEmitter {
     }
 
     fn emit_fn(&mut self, f: &FnDef) {
+        if f.is_spec {
+            let _ = writeln!(self.out, "// Verified spec fn `{}` (erased at runtime)", f.name);
+            return;
+        }
         if !f.does.is_empty() {
             let effs: Vec<String> = f.does.iter().map(|(e, _)| e.to_string()).collect();
             let _ = writeln!(self.out, "// Verified effects: [{}]", effs.join(", "));
@@ -676,6 +680,20 @@ impl RustEmitter {
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push('}');
+            }
+            ExprKind::Forall {
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                let _ = write!(self.out, "forall {} in ", var);
+                self.emit_expr(lo);
+                self.out.push_str("..");
+                self.emit_expr(hi);
+                self.out.push_str(" { ");
+                self.emit_expr(body);
+                self.out.push_str(" }");
             }
             ExprKind::Block(b) => self.emit_block(b),
         }

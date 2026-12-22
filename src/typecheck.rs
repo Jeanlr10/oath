@@ -14,6 +14,7 @@ pub struct CheckedProgram {
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
+    pub is_spec: bool,
     pub params: Vec<(String, Type)>,
     pub ret_ty: Type,
     pub effects: BTreeSet<Effect>,
@@ -94,6 +95,7 @@ pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> 
             f.name.clone(),
             FnSig {
                 name: f.name.clone(),
+                is_spec: f.is_spec,
                 params: f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
                 ret_ty: f.ret_ty.clone(),
                 effects: effs,
@@ -243,6 +245,11 @@ fn collect_callees_expr(expr: &Expr, out: &mut HashSet<String>) {
             for arm in arms {
                 collect_callees_expr(&arm.body, out);
             }
+        }
+        ExprKind::Forall { lo, hi, body, .. } => {
+            collect_callees_expr(lo, out);
+            collect_callees_expr(hi, out);
+            collect_callees_expr(body, out);
         }
         ExprKind::Block(b) => collect_callees_block(b, out),
         _ => {}
@@ -405,6 +412,73 @@ impl<'a> Checker<'a> {
             );
         }
         self.validate_type(&f.ret_ty, f.span);
+
+        if f.is_spec {
+            if !f.does.is_empty() {
+                self.diags.push(Diagnostic::new(
+                    DiagKind::EffectError,
+                    f.span,
+                    format!("`spec fn {}` cannot declare effects", f.name),
+                ));
+            }
+            if !f.requires.is_empty() || !f.ensures.is_empty() || f.decreases.is_some() {
+                self.diags.push(Diagnostic::new(
+                    DiagKind::TypeError,
+                    f.span,
+                    format!(
+                        "`spec fn {}` cannot have `requires`, `ensures`, or `decreases` clauses",
+                        f.name
+                    ),
+                ));
+            }
+            for p in &f.params {
+                if matches!(p.ty, Type::MutRef(_)) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        p.span,
+                        format!("`spec fn {}` cannot take `&mut` parameter `{}`", f.name, p.name),
+                    ));
+                }
+            }
+            if self.recursive_fns.contains(&f.name) {
+                self.diags.push(Diagnostic::new(
+                    DiagKind::TypeError,
+                    f.span,
+                    format!("`spec fn {}` cannot be recursive", f.name),
+                ));
+            }
+            let mut spec_effs = BTreeSet::new();
+            if !f.body.stmts.is_empty() || f.body.tail.is_none() {
+                self.diags.push(Diagnostic::new(
+                    DiagKind::TypeError,
+                    f.body.span,
+                    format!(
+                        "`spec fn {}` body must be a single pure expression",
+                        f.name
+                    ),
+                ));
+            } else if let Some(tail) = &f.body.tail {
+                let body_ty = self.check_expr(
+                    tail,
+                    &mut env,
+                    Some(&f.ret_ty),
+                    ExprContext::Requires,
+                    &f.ret_ty,
+                    &mut spec_effs,
+                );
+                if body_ty != f.ret_ty {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        tail.span,
+                        format!(
+                            "`spec fn {}` expects return type `{}`, found `{}`",
+                            f.name, f.ret_ty, body_ty
+                        ),
+                    ));
+                }
+            }
+            return;
+        }
 
         let mut spec_effs = BTreeSet::new();
         for req in &f.requires {
@@ -1010,7 +1084,14 @@ impl<'a> Checker<'a> {
                 }
             },
             ExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor => {
                     let lt = self.check_expr(lhs, env, expected, ctx, ret_ty, effects);
                     let rt = self.check_expr(
                         rhs,
@@ -1030,6 +1111,18 @@ impl<'a> Checker<'a> {
                             DiagKind::TypeError,
                             expr.span,
                             format!("operator `{}` requires matching integer types, found `{}` and `{}`", op, lt, rt),
+                        ));
+                    }
+                    lt
+                }
+                BinOp::Shl | BinOp::Shr => {
+                    let lt = self.check_expr(lhs, env, expected, ctx, ret_ty, effects);
+                    let rt = self.check_expr(rhs, env, Some(&Type::U32), ctx, ret_ty, effects);
+                    if !lt.is_int() || !rt.is_int() {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            format!("shift `{}` requires integer operands, found `{}` and `{}`", op, lt, rt),
                         ));
                     }
                     lt
@@ -1127,10 +1220,32 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Call { callee, args } => {
                 if ctx != ExprContext::Body {
+                    let is_spec_callee = self
+                        .fn_sigs
+                        .get(callee)
+                        .map(|s| s.is_spec)
+                        .unwrap_or(false);
+                    if !is_spec_callee {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            format!(
+                                "cannot call non-spec function `{}` inside a specification clause",
+                                callee
+                            ),
+                        ));
+                        return Type::Unit;
+                    }
+                } else if self
+                    .fn_sigs
+                    .get(callee)
+                    .map(|s| s.is_spec)
+                    .unwrap_or(false)
+                {
                     self.diags.push(Diagnostic::new(
                         DiagKind::TypeError,
                         expr.span,
-                        format!("cannot call function `{}` inside a specification clause", callee),
+                        format!("cannot call `spec fn {}` in runtime code", callee),
                     ));
                     return Type::Unit;
                 }
@@ -2395,6 +2510,53 @@ impl<'a> Checker<'a> {
                 }
 
                 arm_ty.unwrap_or(Type::Unit)
+            }
+            ExprKind::Forall {
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                if ctx == ExprContext::Body {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        "`forall` is only valid inside specification clauses",
+                    ));
+                    return Type::Bool;
+                }
+                let lo_ty = self.check_expr(lo, env, Some(&Type::Usize), ctx, ret_ty, effects);
+                let hi_ty = self.check_expr(hi, env, Some(&lo_ty), ctx, ret_ty, effects);
+                if !lo_ty.is_int() || !hi_ty.is_int() {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        format!(
+                            "`forall` bounds must be integers, found `{}` and `{}`",
+                            lo_ty, hi_ty
+                        ),
+                    ));
+                }
+                let mut q_env = env.clone();
+                q_env.insert(
+                    var.clone(),
+                    VarInfo {
+                        ty: lo_ty,
+                        mutable: false,
+                        moved: false,
+                        is_mut_param: false,
+                        was_mutated: false,
+                    },
+                );
+                let bty = self.check_expr(body, &mut q_env, Some(&Type::Bool), ctx, ret_ty, effects);
+                if bty != Type::Bool {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        body.span,
+                        format!("`forall` body must be `bool`, found `{}`", bty),
+                    ));
+                }
+                Type::Bool
             }
             ExprKind::Block(b) => self.check_block(b, env, expected, ret_ty, effects),
         }

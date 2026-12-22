@@ -30,6 +30,9 @@ When writing `.oath` programs, **you cannot underpromise** what a function needs
    - Prove `Vec::pop()` is only called when `v.len() > 0`.
    - Add `invariant { ... }` and `decreases { ... }` to `while` loops (or declare `does [diverge]`).
    - Add `decreases { ... }` to direct or mutually recursive functions (or declare `does [diverge]`).
+   - Use `spec fn` for reusable pure predicates in contracts (erased at runtime, cannot be recursive or called in runtime code).
+   - Use `forall i in lo..hi { ... }` for quantified slice/`Vec`/`Arena` preconditions and loop invariants.
+   - Keep shift amounts in `[0..bit_width)` and guard left shifts (`<<`) against integer overflow.
 
 ## Commands
 

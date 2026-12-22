@@ -192,6 +192,11 @@ fn rewrite_expr(expr: &mut Expr, enums: &HashSet<String>) {
                 rewrite_expr(&mut arm.body, enums);
             }
         }
+        ExprKind::Forall { lo, hi, body, .. } => {
+            rewrite_expr(lo, enums);
+            rewrite_expr(hi, enums);
+            rewrite_expr(body, enums);
+        }
         ExprKind::Block(b) => rewrite_block(b, enums),
         _ => {}
     }
@@ -265,7 +270,11 @@ impl Parser {
                 }
                 TokenKind::Struct => structs.push(self.parse_struct()?),
                 TokenKind::Enum => enums.push(self.parse_enum()?),
-                TokenKind::Fn => functions.push(self.parse_fn()?),
+                TokenKind::Spec => {
+                    self.bump();
+                    functions.push(self.parse_fn(true)?);
+                }
+                TokenKind::Fn => functions.push(self.parse_fn(false)?),
                 _ => {
                     return Err(Diagnostic::new(
                         DiagKind::ParseError,
@@ -363,7 +372,7 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self) -> Result<FnDef, Diagnostic> {
+    fn parse_fn(&mut self, is_spec: bool) -> Result<FnDef, Diagnostic> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LParen, "`(`")?;
@@ -457,6 +466,7 @@ impl Parser {
         let body = self.parse_block()?;
         let end = body.span;
         Ok(FnDef {
+            is_spec,
             name,
             params,
             ret_ty,
@@ -467,6 +477,28 @@ impl Parser {
             body,
             span: start.merge(end),
         })
+    }
+
+    fn expect_gt(&mut self) -> Result<Token, Diagnostic> {
+        if matches!(self.cur().kind, TokenKind::Gt) {
+            return Ok(self.bump());
+        }
+        if matches!(self.cur().kind, TokenKind::Shr) {
+            let sp = self.cur().span;
+            self.tokens[self.pos] = Token {
+                kind: TokenKind::Gt,
+                span: Span::new(sp.start + 1, sp.end, sp.line, sp.col + 1),
+            };
+            return Ok(Token {
+                kind: TokenKind::Gt,
+                span: Span::new(sp.start, sp.start + 1, sp.line, sp.col),
+            });
+        }
+        Err(Diagnostic::new(
+            DiagKind::ParseError,
+            self.cur().span,
+            format!("expected `>`, found {:?}", self.cur().kind),
+        ))
     }
 
     fn parse_type(&mut self) -> Result<Type, Diagnostic> {
@@ -517,13 +549,13 @@ impl Parser {
                 if s == "Vec" && matches!(self.cur().kind, TokenKind::Lt) {
                     self.bump();
                     let elem = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "`>`")?;
+                    self.expect_gt()?;
                     return Ok(Type::Vec(Box::new(elem)));
                 }
                 if s == "Option" && matches!(self.cur().kind, TokenKind::Lt) {
                     self.bump();
                     let inner = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "`>`")?;
+                    self.expect_gt()?;
                     return Ok(Type::Option(Box::new(inner)));
                 }
                 if s == "Result" && matches!(self.cur().kind, TokenKind::Lt) {
@@ -531,19 +563,19 @@ impl Parser {
                     let ok_t = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "`,`")?;
                     let err_t = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "`>`")?;
+                    self.expect_gt()?;
                     return Ok(Type::Result(Box::new(ok_t), Box::new(err_t)));
                 }
                 if s == "Arena" && matches!(self.cur().kind, TokenKind::Lt) {
                     self.bump();
                     let elem = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "`>`")?;
+                    self.expect_gt()?;
                     return Ok(Type::Arena(Box::new(elem)));
                 }
                 if s == "Map" && matches!(self.cur().kind, TokenKind::Lt) {
                     self.bump();
                     let val_t = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "`>`")?;
+                    self.expect_gt()?;
                     return Ok(Type::Map(Box::new(val_t)));
                 }
                 Ok(match s.as_str() {
@@ -836,7 +868,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, Diagnostic> {
-        let mut lhs = self.parse_add()?;
+        let mut lhs = self.parse_bitor()?;
         loop {
             let op = match self.cur().kind {
                 TokenKind::EqEq => BinOp::Eq,
@@ -845,6 +877,83 @@ impl Parser {
                 TokenKind::Le => BinOp::Le,
                 TokenKind::Gt => BinOp::Gt,
                 TokenKind::Ge => BinOp::Ge,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_bitor()?;
+            let sp = lhs.span.merge(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.cur().kind, TokenKind::Pipe) {
+            self.bump();
+            let rhs = self.parse_bitxor()?;
+            let sp = lhs.span.merge(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitOr,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.cur().kind, TokenKind::Caret) {
+            self.bump();
+            let rhs = self.parse_bitand()?;
+            let sp = lhs.span.merge(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitXor,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_shift()?;
+        while matches!(self.cur().kind, TokenKind::Amp) {
+            self.bump();
+            let rhs = self.parse_shift()?;
+            let sp = lhs.span.merge(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitAnd,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.cur().kind {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
                 _ => break,
             };
             self.bump();
@@ -1162,6 +1271,29 @@ impl Parser {
                 Ok(Expr {
                     kind: ExprKind::Block(block),
                     span: sp,
+                })
+            }
+            TokenKind::Forall => {
+                self.bump();
+                let (var, _) = self.expect_ident()?;
+                self.expect(&TokenKind::In, "`in`")?;
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = false;
+                let lo = self.parse_expr()?;
+                self.expect(&TokenKind::DotDot, "`..`")?;
+                let hi = self.parse_expr()?;
+                self.allow_struct_lit = prev;
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let body = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+                Ok(Expr {
+                    kind: ExprKind::Forall {
+                        var,
+                        lo: Box::new(lo),
+                        hi: Box::new(hi),
+                        body: Box::new(body),
+                    },
+                    span: tok.span.merge(end),
                 })
             }
             TokenKind::Match => {

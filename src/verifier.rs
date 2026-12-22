@@ -32,6 +32,12 @@ pub fn verify_program(
         .iter()
         .map(|f| (f.name.clone(), f))
         .collect();
+    let spec_fns: HashMap<String, &FnDef> = prog
+        .functions
+        .iter()
+        .filter(|f| f.is_spec)
+        .map(|f| (f.name.clone(), f))
+        .collect();
 
     // 1. Check struct invariants are satisfiable (non-vacuous)
     for s in &prog.structs {
@@ -66,10 +72,22 @@ pub fn verify_program(
 
     // 2. Verify each function
     for f in &prog.functions {
+        if f.is_spec {
+            certificates.push(FnCertificate {
+                name: f.name.clone(),
+                effects: Vec::new(),
+                obligations_proved: 0,
+                non_vacuous_requires: true,
+                non_trivial_ensures: true,
+                total: true,
+            });
+            continue;
+        }
         let mut verifier = FnVerifier {
             f,
             checked,
             fn_defs: &fn_defs,
+            spec_fns: &spec_fns,
             solver: &solver,
             diags: &mut diags,
             obligations_proved: 0,
@@ -95,10 +113,21 @@ struct LoopCtx {
     break_states: Vec<SymState>,
 }
 
+#[derive(Debug, Clone)]
+struct QuantifiedFact {
+    var: String,
+    lo: Term,
+    hi: Term,
+    body: Expr,
+    env: HashMap<String, Term>,
+    old_env: HashMap<String, Term>,
+}
+
 struct FnVerifier<'a> {
     f: &'a FnDef,
     checked: &'a CheckedProgram,
     fn_defs: &'a HashMap<String, &'a FnDef>,
+    spec_fns: &'a HashMap<String, &'a FnDef>,
     solver: &'a Solver,
     diags: &'a mut Vec<Diagnostic>,
     obligations_proved: usize,
@@ -109,6 +138,8 @@ struct FnVerifier<'a> {
 #[derive(Debug, Clone)]
 struct SymState {
     assumptions: Vec<Formula>,
+    quantifiers: Vec<QuantifiedFact>,
+    elem_writes: Vec<(String, Term, Term)>,
     env: HashMap<String, Term>,
     old_env: HashMap<String, Term>,
     var_types: HashMap<String, Type>,
@@ -126,6 +157,8 @@ impl<'a> FnVerifier<'a> {
     fn verify_fn(&mut self) -> FnCertificate {
         let mut state = SymState {
             assumptions: Vec::new(),
+            quantifiers: Vec::new(),
+            elem_writes: Vec::new(),
             env: HashMap::new(),
             old_env: HashMap::new(),
             var_types: HashMap::new(),
@@ -140,13 +173,10 @@ impl<'a> FnVerifier<'a> {
         }
         state.old_env = state.env.clone();
 
-        // Add `requires` clauses to assumptions
-        let mut req_formulas = Vec::new();
+        // Add `requires` clauses to assumptions (expanding `spec fn` & registering `forall`)
         for req in &self.f.requires {
-            if let Some(form) = expr_to_formula(req, &state.env, &state.old_env, None, &self.checked.structs) {
-                req_formulas.push(form.clone());
-                state.assumptions.push(form);
-            }
+            let expanded = inline_spec_fns(req, self.spec_fns, 0);
+            self.assume_expr(&expanded, &mut state, None, None);
         }
 
         // === ANTI-UNDERPROMISING CHECKS ===
@@ -246,8 +276,9 @@ impl<'a> FnVerifier<'a> {
                 }
                 let mut ens_forms = Vec::new();
                 for ens in &self.f.ensures {
+                    let expanded = inline_spec_fns(ens, self.spec_fns, 0);
                     if let Some(form) = expr_to_formula(
-                        ens,
+                        &expanded,
                         &post_state.env,
                         &post_state.old_env,
                         res_term.as_ref(),
@@ -356,6 +387,9 @@ impl<'a> FnVerifier<'a> {
                 };
                 let lt = Term::Var(lsym);
                 state.env.insert(len_k, lt.clone());
+                if sym != name {
+                    state.env.insert(format!("{}#len", sym), lt.clone());
+                }
                 add_type_bounds(&lt, &Type::Usize, &mut state.assumptions);
             }
             Type::Option(inner) => {
@@ -527,16 +561,15 @@ impl<'a> FnVerifier<'a> {
         }
 
         for ens in &self.f.ensures {
-            if let Some(form) =
-                expr_to_formula(ens, &post_env, &state.old_env, res_term, &self.checked.structs)
-            {
-                self.prove_obligation(
-                    &state.assumptions,
-                    &form,
-                    ens.span,
-                    format!("postcondition (`ensures`) of `{}` could not be proved", self.f.name),
-                );
-            }
+            let expanded = inline_spec_fns(ens, self.spec_fns, 0);
+            self.prove_expr(
+                &expanded,
+                state,
+                &post_env,
+                res_term,
+                ens.span,
+                &format!("postcondition (`ensures`) of `{}` could not be proved", self.f.name),
+            );
         }
     }
 
@@ -678,7 +711,8 @@ impl<'a> FnVerifier<'a> {
                             let val_evals = self.verify_expr(value, st1, Some(&target_ty), entry_dec);
                             for (mut st2, val) in val_evals {
                                 let elem_k = format!("{}[{}]", root, idx_term);
-                                st2.env.insert(elem_k, val);
+                                st2.env.insert(elem_k, val.clone());
+                                st2.elem_writes.push((root.clone(), idx_term.clone(), val));
                                 out.push(st2);
                             }
                         }
@@ -688,21 +722,18 @@ impl<'a> FnVerifier<'a> {
                 }
             }
             Stmt::Assert { expr, span } => {
-                if let Some(form) =
-                    expr_to_formula(expr, &state.env, &state.old_env, None, &self.checked.structs)
-                {
-                    self.prove_obligation(
-                        &state.assumptions,
-                        &form,
-                        *span,
-                        "compile-time `assert` could not be proved",
-                    );
-                    let mut st = state;
-                    st.assumptions.push(form);
-                    vec![st]
-                } else {
-                    vec![state]
-                }
+                let expanded = inline_spec_fns(expr, self.spec_fns, 0);
+                self.prove_expr(
+                    &expanded,
+                    &state,
+                    &state.env,
+                    None,
+                    *span,
+                    "compile-time `assert` could not be proved",
+                );
+                let mut st = state;
+                self.assume_expr(&expanded, &mut st, None, None);
+                vec![st]
             }
             Stmt::Return { value, span } => {
                 if let Some(v) = value {
@@ -730,20 +761,15 @@ impl<'a> FnVerifier<'a> {
             } => {
                 // 1. Base case: prove all invariants hold on entry
                 for inv in invariants {
-                    if let Some(form) = expr_to_formula(
-                        inv,
+                    let expanded = inline_spec_fns(inv, self.spec_fns, 0);
+                    self.prove_expr(
+                        &expanded,
+                        &state,
                         &state.env,
-                        &state.old_env,
                         None,
-                        &self.checked.structs,
-                    ) {
-                        self.prove_obligation(
-                            &state.assumptions,
-                            &form,
-                            inv.span,
-                            "loop invariant could not be proved on loop entry",
-                        );
-                    }
+                        inv.span,
+                        "loop invariant could not be proved on loop entry",
+                    );
                 }
 
                 // Collect modified variables in loop body
@@ -752,19 +778,25 @@ impl<'a> FnVerifier<'a> {
 
                 // 2. Inductive step: havoc modified vars, assume invariants && cond
                 let mut ind_state = state.clone();
+                ind_state.elem_writes.clear();
                 for v in &modified {
                     self.havoc_var(&mut ind_state, v);
+                    ind_state.quantifiers.retain(|q| {
+                        let base_check = match &q.body.kind {
+                            ExprKind::Binary { lhs, .. } => match &lhs.kind {
+                                ExprKind::Index { base, .. } => {
+                                    extract_root_var(base).as_deref() != Some(v.as_str())
+                                }
+                                _ => true,
+                            },
+                            _ => true,
+                        };
+                        base_check
+                    });
                 }
                 for inv in invariants {
-                    if let Some(form) = expr_to_formula(
-                        inv,
-                        &ind_state.env,
-                        &ind_state.old_env,
-                        None,
-                        &self.checked.structs,
-                    ) {
-                        ind_state.assumptions.push(form);
-                    }
+                    let expanded = inline_spec_fns(inv, self.spec_fns, 0);
+                    self.assume_expr(&expanded, &mut ind_state, None, None);
                 }
                 let cond_form_ind = expr_to_formula(
                     cond,
@@ -806,20 +838,15 @@ impl<'a> FnVerifier<'a> {
                             continue;
                         }
                         for inv in invariants {
-                            if let Some(form) = expr_to_formula(
-                                inv,
+                            let expanded = inline_spec_fns(inv, self.spec_fns, 0);
+                            self.prove_expr(
+                                &expanded,
+                                &bst,
                                 &bst.env,
-                                &bst.old_env,
                                 None,
-                                &self.checked.structs,
-                            ) {
-                                self.prove_obligation(
-                                    &bst.assumptions,
-                                    &form,
-                                    inv.span,
-                                    "loop invariant is not preserved by loop body",
-                                );
-                            }
+                                inv.span,
+                                "loop invariant is not preserved by loop body",
+                            );
                         }
                         if let (Some(dec_expr), Some(d_before)) = (decreases, &dec_before) {
                             if let Some(d_after) = self.eval_pure_term(dec_expr, &bst) {
@@ -839,19 +866,25 @@ impl<'a> FnVerifier<'a> {
 
                 // 3. Post-loop state: normal exit (havoc + invariants + !cond) plus any reachable `break` exits
                 let mut post_state = state;
+                post_state.elem_writes.clear();
                 for v in &modified {
                     self.havoc_var(&mut post_state, v);
+                    post_state.quantifiers.retain(|q| {
+                        let base_check = match &q.body.kind {
+                            ExprKind::Binary { lhs, .. } => match &lhs.kind {
+                                ExprKind::Index { base, .. } => {
+                                    extract_root_var(base).as_deref() != Some(v.as_str())
+                                }
+                                _ => true,
+                            },
+                            _ => true,
+                        };
+                        base_check
+                    });
                 }
                 for inv in invariants {
-                    if let Some(form) = expr_to_formula(
-                        inv,
-                        &post_state.env,
-                        &post_state.old_env,
-                        None,
-                        &self.checked.structs,
-                    ) {
-                        post_state.assumptions.push(form);
-                    }
+                    let expanded = inline_spec_fns(inv, self.spec_fns, 0);
+                    self.assume_expr(&expanded, &mut post_state, None, None);
                 }
                 if let Some(cf) = expr_to_formula(
                     cond,
@@ -1178,6 +1211,38 @@ impl<'a> FnVerifier<'a> {
                                 };
                                 out.push((st2, res));
                             }
+                            BinOp::BitAnd => {
+                                out.push((st2, Term::BitAnd(Box::new(lt.clone()), Box::new(rt))));
+                            }
+                            BinOp::BitOr => {
+                                out.push((st2, Term::BitOr(Box::new(lt.clone()), Box::new(rt))));
+                            }
+                            BinOp::BitXor => {
+                                out.push((st2, Term::BitXor(Box::new(lt.clone()), Box::new(rt))));
+                            }
+                            BinOp::Shl | BinOp::Shr => {
+                                let w = ty.bit_width().unwrap_or(64) as i128;
+                                self.prove_obligation(
+                                    &st2.assumptions,
+                                    &Formula::and(vec![
+                                        Formula::Cmp(CmpOp::Ge, rt.clone(), Term::Const(0)),
+                                        Formula::Cmp(CmpOp::Lt, rt.clone(), Term::Const(w)),
+                                    ]),
+                                    expr.span,
+                                    format!(
+                                        "shift amount out of range for `{}` (must be in [0..{}))",
+                                        ty, w
+                                    ),
+                                );
+                                let res = if *op == BinOp::Shl {
+                                    let t = Term::Shl(Box::new(lt.clone()), Box::new(rt));
+                                    self.check_int_bounds(&st2.assumptions, &t, &ty, expr.span, "left shift");
+                                    t
+                                } else {
+                                    Term::Shr(Box::new(lt.clone()), Box::new(rt))
+                                };
+                                out.push((st2, res));
+                            }
                             _ => {
                                 let v = Term::Var(self.fresh_var("cmp"));
                                 out.push((st2, v));
@@ -1216,7 +1281,7 @@ impl<'a> FnVerifier<'a> {
             ExprKind::Index { base, index } => {
                 let idx_evals = self.verify_expr(index, state, Some(&Type::Usize), entry_dec);
                 let mut out = Vec::new();
-                for (st, idx_t) in idx_evals {
+                for (mut st, idx_t) in idx_evals {
                     let base_name = match &base.kind {
                         ExprKind::Var(v) => v.clone(),
                         _ => "arr".to_string(),
@@ -1235,12 +1300,20 @@ impl<'a> FnVerifier<'a> {
                         expr.span,
                         format!("array/slice index out of bounds on `{}`", base_name),
                     );
+                    self.instantiate_quantifiers(&mut st, &idx_t);
                     let elem_k = format!("{}[{}]", base_name, idx_t);
                     let res = st
                         .env
                         .get(&elem_k)
                         .cloned()
                         .unwrap_or_else(|| Term::Var(elem_k));
+                    let elem_ty = match st.var_types.get(&base_name).map(|t| t.strip_ref()) {
+                        Some(Type::Array(t, _)) | Some(Type::Slice(t)) | Some(Type::Vec(t)) => {
+                            (**t).clone()
+                        }
+                        _ => Type::I64,
+                    };
+                    add_type_bounds(&res, &elem_ty, &mut st.assumptions);
                     out.push((st, res));
                 }
                 out
@@ -1475,7 +1548,9 @@ impl<'a> FnVerifier<'a> {
                     .map(|(st, val)| (st, val.unwrap_or(Term::Const(0))))
                     .collect()
             }
-            ExprKind::Result | ExprKind::Old(_) => vec![(state, Term::Const(0))],
+            ExprKind::Result | ExprKind::Old(_) | ExprKind::Forall { .. } => {
+                vec![(state, Term::Const(0))]
+            }
         }
     }
 
@@ -1637,7 +1712,8 @@ impl<'a> FnVerifier<'a> {
                     span,
                     format!("`{}.alloc(...)` may overflow `Arena` length (`usize::MAX`)", recv_name),
                 );
-                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term);
+                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term.clone());
+                st.elem_writes.push((recv_name.clone(), old_len.clone(), val_term));
                 st.env.insert(len_k, new_len);
                 out.push((st, old_len));
             }
@@ -1861,7 +1937,8 @@ impl<'a> FnVerifier<'a> {
                         recv_name
                     ),
                 );
-                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term);
+                st.env.insert(format!("{}[{}]", recv_name, old_len), val_term.clone());
+                st.elem_writes.push((recv_name.clone(), old_len.clone(), val_term));
                 st.env.insert(len_k, new_len);
                 out.push((st, Term::Const(0)));
             }
@@ -2119,8 +2196,9 @@ impl<'a> FnVerifier<'a> {
             }
 
             for req in &callee_def.requires {
+                let expanded = inline_spec_fns(req, self.spec_fns, 0);
                 if let Some(form) = expr_to_formula(
-                    req,
+                    &expanded,
                     &callee_old_env,
                     &callee_old_env,
                     None,
@@ -2142,6 +2220,8 @@ impl<'a> FnVerifier<'a> {
                 if let (Some(callee_dec), Some(d_entry)) = (&callee_def.decreases, entry_dec) {
                     let tmp_state = SymState {
                         assumptions: st.assumptions.clone(),
+                        quantifiers: Vec::new(),
+                        elem_writes: Vec::new(),
                         env: callee_old_env.clone(),
                         old_env: callee_old_env.clone(),
                         var_types: st.var_types.clone(),
@@ -2222,8 +2302,9 @@ impl<'a> FnVerifier<'a> {
                 callee_post_env.insert("result#p1".to_string(), p1);
             }
             for ens in &callee_def.ensures {
+                let expanded = inline_spec_fns(ens, self.spec_fns, 0);
                 if let Some(form) = expr_to_formula(
-                    ens,
+                    &expanded,
                     &callee_post_env,
                     &callee_old_env,
                     Some(&ret_var),
@@ -2259,6 +2340,130 @@ impl<'a> FnVerifier<'a> {
                     op_name, ty, min_v, max_v
                 ),
             );
+        }
+    }
+
+    fn assume_expr(
+        &self,
+        expr: &Expr,
+        st: &mut SymState,
+        res_term: Option<&Term>,
+        env_override: Option<&HashMap<String, Term>>,
+    ) {
+        let env = env_override.unwrap_or(&st.env);
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.assume_expr(lhs, st, res_term, env_override);
+                self.assume_expr(rhs, st, res_term, env_override);
+            }
+            ExprKind::Forall {
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                if let (Some(lo_t), Some(hi_t)) = (
+                    expr_to_term(lo, env, &st.old_env, res_term),
+                    expr_to_term(hi, env, &st.old_env, res_term),
+                ) {
+                    st.quantifiers.push(QuantifiedFact {
+                        var: var.clone(),
+                        lo: lo_t,
+                        hi: hi_t,
+                        body: (**body).clone(),
+                        env: env.clone(),
+                        old_env: st.old_env.clone(),
+                    });
+                }
+            }
+            _ => {
+                if let Some(form) =
+                    expr_to_formula(expr, env, &st.old_env, res_term, &self.checked.structs)
+                {
+                    st.assumptions.push(form);
+                }
+            }
+        }
+    }
+
+    fn instantiate_quantifiers(&self, st: &mut SymState, idx_term: &Term) {
+        let qs = st.quantifiers.clone();
+        for q in qs {
+            let mut q_env = q.env.clone();
+            q_env.insert(q.var.clone(), idx_term.clone());
+            if let Some(body_f) =
+                expr_to_formula(&q.body, &q_env, &q.old_env, None, &self.checked.structs)
+            {
+                let in_range = Formula::and(vec![
+                    Formula::Cmp(CmpOp::Ge, idx_term.clone(), q.lo),
+                    Formula::Cmp(CmpOp::Lt, idx_term.clone(), q.hi),
+                ]);
+                st.assumptions.push(Formula::implies(in_range, body_f));
+            }
+        }
+    }
+
+    fn prove_expr(
+        &mut self,
+        expr: &Expr,
+        st: &SymState,
+        post_env: &HashMap<String, Term>,
+        res_term: Option<&Term>,
+        span: Span,
+        msg: &str,
+    ) {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.prove_expr(lhs, st, post_env, res_term, span, msg);
+                self.prove_expr(rhs, st, post_env, res_term, span, msg);
+            }
+            ExprKind::Forall {
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                if let (Some(lo_t), Some(hi_t)) = (
+                    expr_to_term(lo, post_env, &st.old_env, res_term),
+                    expr_to_term(hi, post_env, &st.old_env, res_term),
+                ) {
+                    let sk = Term::Var(self.fresh_var(var));
+                    let mut sk_st = st.clone();
+                    sk_st
+                        .assumptions
+                        .push(Formula::Cmp(CmpOp::Ge, sk.clone(), lo_t));
+                    sk_st
+                        .assumptions
+                        .push(Formula::Cmp(CmpOp::Lt, sk.clone(), hi_t));
+                    self.instantiate_quantifiers(&mut sk_st, &sk);
+                    let mut sk_env = post_env.clone();
+                    sk_env.insert(var.clone(), sk.clone());
+                    for (arr, wi, wv) in &st.elem_writes {
+                        let ak = format!("{}[{}]", arr, sk);
+                        let elem_t = sk_env.get(&ak).cloned().unwrap_or_else(|| Term::Var(ak));
+                        sk_st.assumptions.push(Formula::implies(
+                            Formula::Cmp(CmpOp::Eq, sk.clone(), wi.clone()),
+                            Formula::Cmp(CmpOp::Eq, elem_t, wv.clone()),
+                        ));
+                    }
+                    self.prove_expr(body, &sk_st, &sk_env, res_term, span, msg);
+                }
+            }
+            _ => {
+                if let Some(form) =
+                    expr_to_formula(expr, post_env, &st.old_env, res_term, &self.checked.structs)
+                {
+                    self.prove_obligation(&st.assumptions, &form, span, msg.to_string());
+                }
+            }
         }
     }
 
@@ -2436,6 +2641,10 @@ fn expr_to_term(
             method,
             args,
         } if method == "len" && args.is_empty() => {
+            if matches!(receiver.kind, ExprKind::Result) {
+                let lk = "result#len".to_string();
+                return Some(env.get(&lk).cloned().unwrap_or_else(|| Term::Var(lk)));
+            }
             if let ExprKind::Var(v) = &receiver.kind {
                 let lk = format!("{}#len", v);
                 return Some(env.get(&lk).cloned().unwrap_or_else(|| Term::Var(lk)));
@@ -2501,9 +2710,15 @@ fn expr_to_term(
                 BinOp::Mul => Some(Term::mul(lt, rt)),
                 BinOp::Div => Some(Term::Div(Box::new(lt), Box::new(rt))),
                 BinOp::Mod => Some(Term::Mod(Box::new(lt), Box::new(rt))),
+                BinOp::BitAnd => Some(Term::BitAnd(Box::new(lt), Box::new(rt))),
+                BinOp::BitOr => Some(Term::BitOr(Box::new(lt), Box::new(rt))),
+                BinOp::BitXor => Some(Term::BitXor(Box::new(lt), Box::new(rt))),
+                BinOp::Shl => Some(Term::Shl(Box::new(lt), Box::new(rt))),
+                BinOp::Shr => Some(Term::Shr(Box::new(lt), Box::new(rt))),
                 _ => None,
             }
         }
+        ExprKind::Cast { expr: inner, .. } => expr_to_term(inner, env, old_env, result_term),
         _ => None,
     }
 }
@@ -2527,7 +2742,11 @@ fn expr_to_formula(
             method,
             args,
         } if method == "is_empty" && args.is_empty() => {
-            let len_t = if let ExprKind::Var(v) = &receiver.kind {
+            let len_t = if matches!(receiver.kind, ExprKind::Result) {
+                env.get("result#len")
+                    .cloned()
+                    .unwrap_or_else(|| Term::Var("result#len".to_string()))
+            } else if let ExprKind::Var(v) = &receiver.kind {
                 let lk = format!("{}#len", v);
                 env.get(&lk).cloned().unwrap_or_else(|| Term::Var(lk))
             } else {
@@ -2620,19 +2839,248 @@ fn expr_to_formula(
             }
             _ => None,
         },
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            let cf = expr_to_formula(cond, env, old_env, result_term, structs)?;
+            let tf = then_block
+                .tail
+                .as_ref()
+                .and_then(|t| expr_to_formula(t, env, old_env, result_term, structs))?;
+            let ef = else_block
+                .as_ref()
+                .and_then(|b| b.tail.as_ref())
+                .and_then(|t| expr_to_formula(t, env, old_env, result_term, structs))?;
+            Some(Formula::and(vec![
+                Formula::implies(cf.clone(), tf),
+                Formula::implies(Formula::not(cf), ef),
+            ]))
+        }
         _ => None,
+    }
+}
+
+fn inline_spec_fns(expr: &Expr, spec_fns: &HashMap<String, &FnDef>, depth: usize) -> Expr {
+    if depth > 16 || spec_fns.is_empty() {
+        return expr.clone();
+    }
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let Some(sfn) = spec_fns.get(callee) {
+                if let Some(tail) = &sfn.body.tail {
+                    let mut subst = HashMap::new();
+                    for (p, a) in sfn.params.iter().zip(args.iter()) {
+                        subst.insert(p.name.clone(), inline_spec_fns(a, spec_fns, depth + 1));
+                    }
+                    let body_sub = subst_expr(tail, &subst);
+                    return inline_spec_fns(&body_sub, spec_fns, depth + 1);
+                }
+            }
+            Expr {
+                kind: ExprKind::Call {
+                    callee: callee.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| inline_spec_fns(a, spec_fns, depth + 1))
+                        .collect(),
+                },
+                span: expr.span,
+            }
+        }
+        ExprKind::Unary { op, expr: inner } => Expr {
+            kind: ExprKind::Unary {
+                op: *op,
+                expr: Box::new(inline_spec_fns(inner, spec_fns, depth + 1)),
+            },
+            span: expr.span,
+        },
+        ExprKind::Old(inner) => Expr {
+            kind: ExprKind::Old(Box::new(inline_spec_fns(inner, spec_fns, depth + 1))),
+            span: expr.span,
+        },
+        ExprKind::Cast { expr: inner, ty } => Expr {
+            kind: ExprKind::Cast {
+                expr: Box::new(inline_spec_fns(inner, spec_fns, depth + 1)),
+                ty: ty.clone(),
+            },
+            span: expr.span,
+        },
+        ExprKind::Binary { op, lhs, rhs } => Expr {
+            kind: ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(inline_spec_fns(lhs, spec_fns, depth + 1)),
+                rhs: Box::new(inline_spec_fns(rhs, spec_fns, depth + 1)),
+            },
+            span: expr.span,
+        },
+        ExprKind::Forall {
+            var,
+            lo,
+            hi,
+            body,
+        } => Expr {
+            kind: ExprKind::Forall {
+                var: var.clone(),
+                lo: Box::new(inline_spec_fns(lo, spec_fns, depth + 1)),
+                hi: Box::new(inline_spec_fns(hi, spec_fns, depth + 1)),
+                body: Box::new(inline_spec_fns(body, spec_fns, depth + 1)),
+            },
+            span: expr.span,
+        },
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => Expr {
+            kind: ExprKind::If {
+                cond: Box::new(inline_spec_fns(cond, spec_fns, depth + 1)),
+                then_block: Block {
+                    stmts: Vec::new(),
+                    tail: then_block
+                        .tail
+                        .as_ref()
+                        .map(|t| Box::new(inline_spec_fns(t, spec_fns, depth + 1))),
+                    span: then_block.span,
+                },
+                else_block: else_block.as_ref().map(|eb| Block {
+                    stmts: Vec::new(),
+                    tail: eb
+                        .tail
+                        .as_ref()
+                        .map(|t| Box::new(inline_spec_fns(t, spec_fns, depth + 1))),
+                    span: eb.span,
+                }),
+            },
+            span: expr.span,
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn subst_expr(expr: &Expr, subst: &HashMap<String, Expr>) -> Expr {
+    match &expr.kind {
+        ExprKind::Var(v) => subst.get(v).cloned().unwrap_or_else(|| expr.clone()),
+        ExprKind::Unary { op, expr: inner } => Expr {
+            kind: ExprKind::Unary {
+                op: *op,
+                expr: Box::new(subst_expr(inner, subst)),
+            },
+            span: expr.span,
+        },
+        ExprKind::Old(inner) => Expr {
+            kind: ExprKind::Old(Box::new(subst_expr(inner, subst))),
+            span: expr.span,
+        },
+        ExprKind::Cast { expr: inner, ty } => Expr {
+            kind: ExprKind::Cast {
+                expr: Box::new(subst_expr(inner, subst)),
+                ty: ty.clone(),
+            },
+            span: expr.span,
+        },
+        ExprKind::Binary { op, lhs, rhs } => Expr {
+            kind: ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(subst_expr(lhs, subst)),
+                rhs: Box::new(subst_expr(rhs, subst)),
+            },
+            span: expr.span,
+        },
+        ExprKind::Field { base, field } => Expr {
+            kind: ExprKind::Field {
+                base: Box::new(subst_expr(base, subst)),
+                field: field.clone(),
+            },
+            span: expr.span,
+        },
+        ExprKind::Index { base, index } => Expr {
+            kind: ExprKind::Index {
+                base: Box::new(subst_expr(base, subst)),
+                index: Box::new(subst_expr(index, subst)),
+            },
+            span: expr.span,
+        },
+        ExprKind::Call { callee, args } => Expr {
+            kind: ExprKind::Call {
+                callee: callee.clone(),
+                args: args.iter().map(|a| subst_expr(a, subst)).collect(),
+            },
+            span: expr.span,
+        },
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Expr {
+            kind: ExprKind::MethodCall {
+                receiver: Box::new(subst_expr(receiver, subst)),
+                method: method.clone(),
+                args: args.iter().map(|a| subst_expr(a, subst)).collect(),
+            },
+            span: expr.span,
+        },
+        ExprKind::Forall {
+            var,
+            lo,
+            hi,
+            body,
+        } => {
+            let mut inner_subst = subst.clone();
+            inner_subst.remove(var);
+            Expr {
+                kind: ExprKind::Forall {
+                    var: var.clone(),
+                    lo: Box::new(subst_expr(lo, subst)),
+                    hi: Box::new(subst_expr(hi, subst)),
+                    body: Box::new(subst_expr(body, &inner_subst)),
+                },
+                span: expr.span,
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => Expr {
+            kind: ExprKind::If {
+                cond: Box::new(subst_expr(cond, subst)),
+                then_block: Block {
+                    stmts: Vec::new(),
+                    tail: then_block.tail.as_ref().map(|t| Box::new(subst_expr(t, subst))),
+                    span: then_block.span,
+                },
+                else_block: else_block.as_ref().map(|eb| Block {
+                    stmts: Vec::new(),
+                    tail: eb.tail.as_ref().map(|t| Box::new(subst_expr(t, subst))),
+                    span: eb.span,
+                }),
+            },
+            span: expr.span,
+        },
+        _ => expr.clone(),
     }
 }
 
 fn expr_mentions_result(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Result => true,
-        ExprKind::Old(inner) | ExprKind::Unary { expr: inner, .. } => expr_mentions_result(inner),
+        ExprKind::Old(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::OptSome(inner)
+        | ExprKind::ResOk(inner)
+        | ExprKind::ResErr(inner) => expr_mentions_result(inner),
         ExprKind::Binary { lhs, rhs, .. } => expr_mentions_result(lhs) || expr_mentions_result(rhs),
         ExprKind::Field { base, .. } => expr_mentions_result(base),
         ExprKind::Index { base, index } => expr_mentions_result(base) || expr_mentions_result(index),
+        ExprKind::Call { args, .. } => args.iter().any(expr_mentions_result),
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_mentions_result(receiver) || args.iter().any(expr_mentions_result)
+        }
+        ExprKind::Forall { lo, hi, body, .. } => {
+            expr_mentions_result(lo) || expr_mentions_result(hi) || expr_mentions_result(body)
         }
         _ => false,
     }
@@ -2642,7 +3090,11 @@ fn expr_mentions_var_outside_old(expr: &Expr, target: &str) -> bool {
     match &expr.kind {
         ExprKind::Old(_) => false,
         ExprKind::Var(v) => v == target,
-        ExprKind::Unary { expr: inner, .. } => expr_mentions_var_outside_old(inner, target),
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::OptSome(inner)
+        | ExprKind::ResOk(inner)
+        | ExprKind::ResErr(inner) => expr_mentions_var_outside_old(inner, target),
         ExprKind::Binary { lhs, rhs, .. } => {
             expr_mentions_var_outside_old(lhs, target) || expr_mentions_var_outside_old(rhs, target)
         }
@@ -2650,9 +3102,15 @@ fn expr_mentions_var_outside_old(expr: &Expr, target: &str) -> bool {
         ExprKind::Index { base, index } => {
             expr_mentions_var_outside_old(base, target) || expr_mentions_var_outside_old(index, target)
         }
+        ExprKind::Call { args, .. } => args.iter().any(|a| expr_mentions_var_outside_old(a, target)),
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_mentions_var_outside_old(receiver, target)
                 || args.iter().any(|a| expr_mentions_var_outside_old(a, target))
+        }
+        ExprKind::Forall { lo, hi, body, var } => {
+            expr_mentions_var_outside_old(lo, target)
+                || expr_mentions_var_outside_old(hi, target)
+                || (var != target && expr_mentions_var_outside_old(body, target))
         }
         _ => false,
     }

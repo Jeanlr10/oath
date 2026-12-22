@@ -30,10 +30,11 @@ Every compiler front-end and verification pass (`lexer`, `parser`, `typecheck`, 
 - [x] Verified arena allocator (`Arena<T>` with bounds-checked `.get(id)`) and deterministic map (`Map<V>` tracking key presence)
 - [x] Shrunk debug stack frames (`#[inline(never)]` helpers) so plain `cargo test` passes on default 2 MB threads
 
-### Milestone 3 — Verifier Upgrades for Self-Verification
-- [ ] `spec fn` pure specification helpers callable inside `requires`/`ensures`/`invariant`
-- [ ] Bounded quantifiers (`forall i in lo..hi`) for array and arena invariants (e.g., all `ExprId < arena.len()`)
-- [ ] Richer SMT support (bit-vectors/bitwise ops for x86-64 encoding, stronger `div`/`mod` lemmas)
+### Milestone 3 — Verifier Upgrades for Self-Verification *(Complete)*
+- [x] `spec fn` pure specification helpers callable inside `requires`/`ensures`/`invariant` (inlined logically, erased at runtime)
+- [x] Bounded quantifiers (`forall i in lo..hi { P }`) for array, slice, and `Vec` invariants (with Skolemization and write-aware loop preservation)
+- [x] Bitwise & shift operators (`&`, `|`, `^`, `<<`, `>>`) plus hex (`0x...`) and binary (`0b...`) literals with sound SMT bounds, shift-range, and left-shift overflow proofs
+- [x] Nested generic closing angle bracket splitting (`Vec<Option<T>>`)
 
 ### Milestone 4 — Direct x86-64 Linux ELF Backend
 - [ ] Oath MIR lowering (SSA/three-address form with explicit stack slots and basic blocks)

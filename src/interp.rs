@@ -440,6 +440,11 @@ impl<'a> Interpreter<'a> {
             | BinOp::Mul
             | BinOp::Div
             | BinOp::Mod
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
             | BinOp::Lt
             | BinOp::Le
             | BinOp::Gt
@@ -477,6 +482,11 @@ impl<'a> Interpreter<'a> {
                             .map(Value::Int)
                             .ok_or_else(|| EvalFlow::Err("integer overflow in `%`".to_string()))
                     }
+                    BinOp::BitAnd => Ok(Value::Int(a & b)),
+                    BinOp::BitOr => Ok(Value::Int(a | b)),
+                    BinOp::BitXor => Ok(Value::Int(a ^ b)),
+                    BinOp::Shl => Ok(Value::Int((a as u64).wrapping_shl(b as u32) as i128)),
+                    BinOp::Shr => Ok(Value::Int((a as u64).wrapping_shr(b as u32) as i128)),
                     BinOp::Lt => Ok(Value::Bool(a < b)),
                     BinOp::Le => Ok(Value::Bool(a <= b)),
                     BinOp::Gt => Ok(Value::Bool(a > b)),
@@ -619,6 +629,9 @@ impl<'a> Interpreter<'a> {
                     fields,
                 })
             }
+            ExprKind::Forall { .. } => Err(EvalFlow::Err(
+                "`forall` is specification-only and cannot be evaluated at runtime".to_string(),
+            )),
             _ => unreachable!("handled in eval_expr"),
         }
     }
