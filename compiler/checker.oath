@@ -1,0 +1,799 @@
+// Oath 1.0 Self-Hosted Effect & Anti-Underpromising Checker (pure + alloc, zero I/O)
+// Effect bitmask:
+//   1   = io::stdout
+//   2   = io::stderr
+//   4   = io::fs
+//   8   = alloc
+//   16  = env
+//   32  = exit
+//   64  = diverge
+//   128 = panic
+
+struct CheckRes {
+    ok: bool,
+    err_count: u64,
+    msg: String,
+}
+
+struct FnScan {
+    direct_eff: u64,
+    callees: Vec<usize>,
+    mut_names: Vec<String>,
+}
+
+fn chk_err(res: &mut CheckRes, m: str)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    if res.err_count == 0 {
+        res.msg = String::from(m);
+    }
+    res.ok = false;
+    if res.err_count < 1000000 {
+        res.err_count = res.err_count + 1;
+    }
+}
+
+fn check_dup_structs(prog: &AstProgram, res: &mut CheckRes)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    let ss: Vec<AstStruct> = prog.structs;
+    let mut i: usize = 0;
+    while i < ss.len()
+        invariant { i <= ss.len() }
+        decreases { ss.len() - i }
+    {
+        let si: AstStruct = ss[i];
+        let mut j: usize = i + 1;
+        while j < ss.len()
+            invariant { j <= ss.len() }
+            decreases { ss.len() - j }
+        {
+            let sj: AstStruct = ss[j];
+            if si.name.as_str() == sj.name.as_str() {
+                chk_err(res, "duplicate struct declaration");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn check_dup_enums(prog: &AstProgram, res: &mut CheckRes)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    let es: Vec<AstEnum> = prog.enums;
+    let mut i: usize = 0;
+    while i < es.len()
+        invariant { i <= es.len() }
+        decreases { es.len() - i }
+    {
+        let ei: AstEnum = es[i];
+        let mut j: usize = i + 1;
+        while j < es.len()
+            invariant { j <= es.len() }
+            decreases { es.len() - j }
+        {
+            let ej: AstEnum = es[j];
+            if ei.name.as_str() == ej.name.as_str() {
+                chk_err(res, "duplicate enum declaration");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn check_dup_fns(prog: &AstProgram, res: &mut CheckRes)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let mut k: usize = 0;
+    while k < fs.len()
+        invariant { k <= fs.len() }
+        decreases { fs.len() - k }
+    {
+        let fk: AstFn = fs[k];
+        let mut m: usize = k + 1;
+        while m < fs.len()
+            invariant { m <= fs.len() }
+            decreases { fs.len() - m }
+        {
+            let fm: AstFn = fs[m];
+            if fk.name.as_str() == fm.name.as_str() {
+                chk_err(res, "duplicate function declaration");
+            }
+            m = m + 1;
+        }
+        k = k + 1;
+    }
+}
+
+fn expr_direct_effects(prog: &AstProgram, eid: usize) -> u64
+    ensures { result <= 255 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { return 0; }
+    let e: AstExpr = es[eid];
+    if e.kind == 10 {
+        let nm: str = e.name.as_str();
+        if nm == "println" || nm == "print" { return 1; }
+        if nm == "eprintln" || nm == "eprint" { return 2; }
+        return 0;
+    }
+    if e.kind == 11 {
+        let mn: str = e.name.as_str();
+        if mn == "push" || mn == "push_byte" || mn == "push_str" || mn == "alloc" || mn == "insert" {
+            return 8;
+        }
+        return 0;
+    }
+    if e.kind == 19 {
+        return 8;
+    }
+    if e.kind == 26 { return 12; }
+    if e.kind == 27 || e.kind == 28 { return 4; }
+    if e.kind == 29 { return 24; }
+    if e.kind == 30 { return 32; }
+    0
+}
+
+fn is_zero_lit(prog: &AstProgram, eid: usize) -> u64
+    ensures { result <= 1 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { return 1; }
+    let e: AstExpr = es[eid];
+    if e.kind == 1 && e.int_val == 0 { return 1; }
+    0
+}
+
+fn is_bool_lit(prog: &AstProgram, eid: usize, want: i64) -> u64
+    ensures { result <= 1 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { return 0; }
+    let e: AstExpr = es[eid];
+    if e.kind == 2 && e.int_val == want { return 1; }
+    0
+}
+
+fn find_fn_idx(prog: &AstProgram, name: str) -> usize
+    ensures { result <= 10000000 }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let mut i: usize = 0;
+    while i < fs.len()
+        invariant { i <= fs.len() }
+        decreases { fs.len() - i }
+    {
+        let f: AstFn = fs[i];
+        if f.name.as_str() == name {
+            if i <= 10000000 { return i; }
+            return 9999999;
+        }
+        i = i + 1;
+    }
+    9999999
+}
+
+fn find_enum_vars(prog: &AstProgram, name: str) -> usize
+    ensures { result <= 10000000 }
+{
+    let es: Vec<AstEnum> = prog.enums;
+    let mut i: usize = 0;
+    while i < es.len()
+        invariant { i <= es.len() }
+        decreases { es.len() - i }
+    {
+        let en: AstEnum = es[i];
+        if en.name.as_str() == name {
+            if en.vars_len <= 10000000 { return en.vars_len; }
+            return 0;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn check_match_exhaust(prog: &AstProgram, eid: usize, res: &mut CheckRes)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { return; }
+    let e: AstExpr = es[eid];
+    if e.kind != 33 { return; }
+    let arms: Vec<AstArm> = prog.arms;
+    let mut has_wild: u64 = 0;
+    let mut has_some: u64 = 0;
+    let mut has_none: u64 = 0;
+    let mut has_ok: u64 = 0;
+    let mut has_err: u64 = 0;
+    let mut enum_nm: String = String::new();
+    let mut enum_arms: usize = 0;
+    let elen: usize = e.len;
+    let estart: usize = e.start;
+    let mut i: usize = 0;
+    while i < elen
+        invariant { i <= elen }
+        decreases { elen - i }
+    {
+        if estart <= 10000000 && i <= 10000000 {
+            let apos: usize = estart + i;
+            if apos < arms.len() {
+                let a: AstArm = arms[apos];
+                if a.pat_kind == 1 { has_wild = 1; }
+                if a.pat_kind == 4 { has_some = 1; }
+                if a.pat_kind == 5 { has_none = 1; }
+                if a.pat_kind == 6 { has_ok = 1; }
+                if a.pat_kind == 7 { has_err = 1; }
+                if a.pat_kind == 8 {
+                    if enum_arms < 10000000 { enum_arms = enum_arms + 1; }
+                    if a.enum_name.len() > 0 { enum_nm = a.enum_name; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if has_wild == 1 { return; }
+    if (has_some == 1 || has_none == 1) && !(has_some == 1 && has_none == 1) {
+        chk_err(res, "non-exhaustive match on Option");
+        return;
+    }
+    if (has_ok == 1 || has_err == 1) && !(has_ok == 1 && has_err == 1) {
+        chk_err(res, "non-exhaustive match on Result");
+        return;
+    }
+    if enum_arms > 0 && enum_nm.len() > 0 {
+        let need: usize = find_enum_vars(prog, enum_nm.as_str());
+        if need > 0 && enum_arms < need {
+            chk_err(res, "non-exhaustive match on enum");
+        }
+    }
+}
+
+fn root_var_name(prog: &AstProgram, eid: usize) -> String
+    ensures { eid < prog.exprs.len() || result.len() == 0 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() {
+        return String::new();
+    }
+    let mut cur: usize = eid;
+    let mut depth: usize = 0;
+    while depth < 16 && cur < es.len()
+        invariant { depth <= 16 }
+        decreases { 16 - depth }
+    {
+        depth = depth + 1;
+        let e: AstExpr = es[cur];
+        if e.kind == 5 {
+            let s: String = e.name;
+            return s;
+        }
+        if e.kind == 8 && (e.op == 3 || e.op == 4 || e.op == 5) {
+            cur = e.a;
+        } else {
+            return String::new();
+        }
+    }
+    String::new()
+}
+
+fn str_list_contains(list: &Vec<String>, s: str) -> u64
+    ensures { result <= 1 }
+{
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant { i <= list.len() }
+        decreases { list.len() - i }
+    {
+        let it: String = list[i];
+        if it.as_str() == s { return 1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn safe_push_idx_at(idxs: &Vec<usize>, base: usize, off: usize, dst: &mut Vec<usize>)
+    does [alloc]
+    requires { dst.len() <= 10000000 }
+    ensures { dst.len() <= 10000000 }
+{
+    if base <= 10000000 && off <= 10000000 {
+        let pos: usize = base + off;
+        if pos < idxs.len() && dst.len() < 1000000 {
+            dst.push(idxs[pos]);
+        }
+    }
+}
+
+fn scan_stmt_work(prog: &AstProgram, sid: usize, swork: &mut Vec<usize>, work: &mut Vec<usize>, mut_names: &mut Vec<String>) -> u64
+    does [alloc]
+    requires { swork.len() <= 10000000 && work.len() <= 10000000 && mut_names.len() <= 10000000 }
+    ensures { result <= 64 && swork.len() <= 10000000 && work.len() <= 10000000 && mut_names.len() <= 10000000 }
+{
+    let stmts: Vec<AstStmt> = prog.stmts;
+    let idxs: Vec<usize> = prog.idx_pool;
+    let es: Vec<AstExpr> = prog.exprs;
+    if sid >= stmts.len() { return 0; }
+    let st: AstStmt = stmts[sid];
+    if st.kind != 1 && st.a < es.len() && work.len() < 1000000 { work.push(st.a); }
+    if st.kind != 5 && st.b < es.len() && work.len() < 1000000 { work.push(st.b); }
+    if (st.kind == 2 || st.kind == 3 || st.kind == 4) && mut_names.len() < 1000000 {
+        mut_names.push(st.name);
+    }
+    if st.kind == 5 {
+        let mut eff: u64 = 0;
+        if st.has_dec == 0 || is_zero_lit(prog, st.b) == 1 { eff = 64; }
+        let blen: usize = st.len;
+        let bstart: usize = st.start;
+        let mut k: usize = 0;
+        while k < blen
+            invariant { k <= blen && swork.len() <= 10000000 }
+            decreases { blen - k }
+        {
+            if bstart <= 10000000 && k <= 10000000 {
+                let p: usize = bstart + k;
+                if p < idxs.len() && swork.len() < 1000000 { swork.push(idxs[p]); }
+            }
+            k = k + 1;
+        }
+        return eff;
+    }
+    0
+}
+
+fn scan_expr_children(prog: &AstProgram, eid: usize, swork: &mut Vec<usize>, work: &mut Vec<usize>)
+    does [alloc]
+    requires { swork.len() <= 10000000 && work.len() <= 10000000 }
+    ensures { swork.len() <= 10000000 && work.len() <= 10000000 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { return; }
+    let ex: AstExpr = es[eid];
+    if ex.a < es.len() && work.len() < 1000000 { work.push(ex.a); }
+    if ex.b < es.len() && work.len() < 1000000 && ex.kind != 31 { work.push(ex.b); }
+    if ex.c < es.len() && work.len() < 1000000 { work.push(ex.c); }
+    let xlen: usize = ex.len;
+    let xstart: usize = ex.start;
+    if ex.kind == 10 || ex.kind == 11 || ex.kind == 14 || ex.kind == 15 || ex.kind == 16 {
+        let mut k: usize = 0;
+        while k < xlen
+            invariant { k <= xlen && work.len() <= 10000000 }
+            decreases { xlen - k }
+        {
+            if xstart <= 10000000 && k <= 10000000 {
+                let p: usize = xstart + k;
+                if p < idxs.len() && work.len() < 1000000 { work.push(idxs[p]); }
+            }
+            k = k + 1;
+        }
+        return;
+    }
+    if ex.kind == 32 {
+        let mut k: usize = 0;
+        while k < xlen
+            invariant { k <= xlen && swork.len() <= 10000000 }
+            decreases { xlen - k }
+        {
+            if xstart <= 10000000 && k <= 10000000 {
+                let p: usize = xstart + k;
+                if p < idxs.len() && swork.len() < 1000000 { swork.push(idxs[p]); }
+            }
+            k = k + 1;
+        }
+        let xslen: usize = ex.s_len;
+        let xsstart: usize = ex.s_start;
+        let mut k2: usize = 0;
+        while k2 < xslen
+            invariant { k2 <= xslen && swork.len() <= 10000000 }
+            decreases { xslen - k2 }
+        {
+            if xsstart <= 10000000 && k2 <= 10000000 {
+                let p: usize = xsstart + k2;
+                if p < idxs.len() && swork.len() < 1000000 { swork.push(idxs[p]); }
+            }
+            k2 = k2 + 1;
+        }
+        return;
+    }
+    if ex.kind == 33 {
+        let arms: Vec<AstArm> = prog.arms;
+        let mut k: usize = 0;
+        while k < xlen
+            invariant { k <= xlen && swork.len() <= 10000000 && work.len() <= 10000000 }
+            decreases { xlen - k }
+        {
+            if xstart <= 10000000 && k <= 10000000 {
+                let apos: usize = xstart + k;
+                if apos < arms.len() {
+                    let ar: AstArm = arms[apos];
+                    if ar.tail_expr < es.len() && work.len() < 1000000 { work.push(ar.tail_expr); }
+                    let aslen: usize = ar.stmts_len;
+                    let asstart: usize = ar.stmts_start;
+                    let mut k2: usize = 0;
+                    while k2 < aslen
+                        invariant { k2 <= aslen && swork.len() <= 10000000 }
+                        decreases { aslen - k2 }
+                    {
+                        if asstart <= 10000000 && k2 <= 10000000 {
+                            let p: usize = asstart + k2;
+                            if p < idxs.len() && swork.len() < 1000000 { swork.push(idxs[p]); }
+                        }
+                        k2 = k2 + 1;
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+}
+
+fn record_mut_from_expr(prog: &AstProgram, eid: usize, mut_names: &mut Vec<String>)
+    does [alloc]
+    requires { mut_names.len() <= 10000000 }
+    ensures { mut_names.len() <= 10000000 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { return; }
+    let ex: AstExpr = es[eid];
+    if ex.kind == 11 {
+        let mn: str = ex.name.as_str();
+        if mn == "push" || mn == "pop" || mn == "push_byte" || mn == "push_str" || mn == "alloc" || mn == "insert" {
+            let rv: String = root_var_name(prog, ex.a);
+            if rv.len() > 0 && mut_names.len() < 1000000 { mut_names.push(rv); }
+        }
+    }
+    if ex.kind == 10 {
+        let xlen: usize = ex.len;
+        let xstart: usize = ex.start;
+        let mut k: usize = 0;
+        while k < xlen
+            invariant { k <= xlen && mut_names.len() <= 10000000 }
+            decreases { xlen - k }
+        {
+            if xstart <= 10000000 && k <= 10000000 {
+                let ipos: usize = xstart + k;
+                if ipos < idxs.len() {
+                    let aid: usize = idxs[ipos];
+                    if aid < es.len() {
+                        let ae: AstExpr = es[aid];
+                        if ae.kind == 8 && ae.op == 4 {
+                            let rv: String = root_var_name(prog, ae.a);
+                            if rv.len() > 0 && mut_names.len() < 1000000 { mut_names.push(rv); }
+                        } else {
+                            if ae.kind == 5 && mut_names.len() < 1000000 {
+                                mut_names.push(ae.name);
+                            }
+                        }
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+}
+
+fn scan_fn(prog: &AstProgram, fn_idx: usize, res: &mut CheckRes) -> FnScan
+    does [alloc]
+    ensures { result.direct_eff <= 255 && res.err_count >= old(res.err_count) }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let idxs: Vec<usize> = prog.idx_pool;
+    let es: Vec<AstExpr> = prog.exprs;
+    let mut callees: Vec<usize> = Vec::new();
+    let mut mut_names: Vec<String> = Vec::new();
+    if fn_idx >= fs.len() {
+        return FnScan { direct_eff: 0, callees: callees, mut_names: mut_names };
+    }
+    let f: AstFn = fs[fn_idx];
+    let mut eff: u64 = 0;
+    let mut work: Vec<usize> = Vec::new();
+    let mut swork: Vec<usize> = Vec::new();
+    let fslen: usize = f.stmts_len;
+    let fsstart: usize = f.stmts_start;
+    let mut i: usize = 0;
+    while i < fslen
+        invariant { i <= fslen && swork.len() <= 10000000 }
+        decreases { fslen - i }
+    {
+        if fsstart <= 10000000 && i <= 10000000 {
+            let p: usize = fsstart + i;
+            if p < idxs.len() && swork.len() < 1000000 { swork.push(idxs[p]); }
+        }
+        i = i + 1;
+    }
+    if f.tail_expr < es.len() { work.push(f.tail_expr); }
+    let mut steps: usize = 0;
+    while steps < 500000 && (swork.len() > 0 || work.len() > 0)
+        invariant { steps <= 500000 }
+        decreases { 500000 - steps }
+    {
+        steps = steps + 1;
+        if swork.len() > 10000000 || work.len() > 10000000 || mut_names.len() > 10000000 {
+            break;
+        }
+        if swork.len() > 0 {
+            let sid: usize = swork.pop();
+            let se: u64 = scan_stmt_work(prog, sid, &mut swork, &mut work, &mut mut_names);
+            eff = eff | se;
+        } else {
+            let eid: usize = work.pop();
+            if eid < es.len() {
+                eff = eff | expr_direct_effects(prog, eid);
+                check_match_exhaust(prog, eid, res);
+                record_mut_from_expr(prog, eid, &mut mut_names);
+                let ex: AstExpr = es[eid];
+                if ex.kind == 10 {
+                    let ci: usize = find_fn_idx(prog, ex.name.as_str());
+                    if ci < fs.len() && callees.len() < 1000000 {
+                        callees.push(ci);
+                    }
+                }
+                scan_expr_children(prog, eid, &mut swork, &mut work);
+            }
+        }
+    }
+    if eff > 255 { eff = 255; }
+    FnScan { direct_eff: eff, callees: callees, mut_names: mut_names }
+}
+
+fn check_fn_contracts(prog: &AstProgram, fn_idx: usize, mut_names: &Vec<String>, res: &mut CheckRes)
+    does [alloc]
+    ensures { res.err_count >= old(res.err_count) }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let ts: Vec<AstType> = prog.types;
+    let ps: Vec<AstParam> = prog.params;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if fn_idx >= fs.len() { return; }
+    let f: AstFn = fs[fn_idx];
+    if f.is_spec == 1 { return; }
+    let mut is_unit: u64 = 1;
+    let rty_idx: usize = f.ret_ty;
+    if rty_idx < ts.len() {
+        let rt: AstType = ts[rty_idx];
+        if rt.kind != 10 { is_unit = 0; }
+    }
+    let mut has_mut: u64 = 0;
+    let fplen: usize = f.params_len;
+    let fpstart: usize = f.params_start;
+    let mut pi: usize = 0;
+    while pi < fplen
+        invariant { pi <= fplen }
+        decreases { fplen - pi }
+    {
+        if fpstart <= 10000000 && pi <= 10000000 {
+            let ppos: usize = fpstart + pi;
+            if ppos < ps.len() {
+                let p: AstParam = ps[ppos];
+                if p.is_mut == 1 {
+                    has_mut = 1;
+                    if str_list_contains(mut_names, p.name.as_str()) == 0 {
+                        chk_err(res, "underpromise: unused &mut parameter");
+                    }
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+    if (is_unit == 0 || has_mut == 1) && f.ens_len == 0 {
+        chk_err(res, "underpromise: non-unit or &mut function missing ensures");
+    }
+    let frlen: usize = f.req_len;
+    let frstart: usize = f.req_start;
+    let mut ri: usize = 0;
+    while ri < frlen
+        invariant { ri <= frlen }
+        decreases { frlen - ri }
+    {
+        if frstart <= 10000000 && ri <= 10000000 {
+            let rpos: usize = frstart + ri;
+            if rpos < idxs.len() {
+                if is_bool_lit(prog, idxs[rpos], 0) == 1 {
+                    chk_err(res, "unsatisfiable requires { false }");
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+    let felen: usize = f.ens_len;
+    let festart: usize = f.ens_start;
+    let mut ei: usize = 0;
+    while ei < felen
+        invariant { ei <= felen }
+        decreases { felen - ei }
+    {
+        if festart <= 10000000 && ei <= 10000000 {
+            let epos: usize = festart + ei;
+            if epos < idxs.len() {
+                if is_bool_lit(prog, idxs[epos], 1) == 1 {
+                    chk_err(res, "vacuous ensures { true }");
+                }
+            }
+        }
+        ei = ei + 1;
+    }
+}
+
+fn check_ast(prog: &AstProgram) -> CheckRes
+    does [alloc]
+    ensures { result.ok == (result.err_count == 0) }
+{
+    let mut res: CheckRes = CheckRes { ok: true, err_count: 0, msg: String::new() };
+    check_dup_structs(prog, &mut res);
+    check_dup_enums(prog, &mut res);
+    check_dup_fns(prog, &mut res);
+    let fs: Vec<AstFn> = prog.fns;
+    let n: usize = fs.len();
+    let mut effs: Vec<u64> = Vec::new();
+    let mut edge_from: Vec<usize> = Vec::new();
+    let mut edge_to: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && effs.len() == i && edge_from.len() == edge_to.len() && edge_from.len() <= 10000000 }
+        decreases { n - i }
+    {
+        let sc: FnScan = scan_fn(prog, i, &mut res);
+        effs.push(sc.direct_eff);
+        let cls: Vec<usize> = sc.callees;
+        let mns: Vec<String> = sc.mut_names;
+        let mut c: usize = 0;
+        while c < cls.len()
+            invariant { c <= cls.len() && edge_from.len() == edge_to.len() && edge_from.len() <= 10000000 }
+            decreases { cls.len() - c }
+        {
+            if edge_from.len() < 10000000 && edge_to.len() < 10000000 {
+                edge_from.push(i);
+                edge_to.push(cls[c]);
+            }
+            c = c + 1;
+        }
+        check_fn_contracts(prog, i, &mns, &mut res);
+        i = i + 1;
+    }
+    // Mark recursion cycles without `decreases` as potentially diverging (64)
+    let mut ri: usize = 0;
+    while ri < n
+        invariant { ri <= n && effs.len() == n && edge_from.len() == edge_to.len() }
+        decreases { n - ri }
+    {
+        let rf: AstFn = fs[ri];
+        if rf.is_spec == 0 && rf.dec_expr == 9999999 {
+            let mut work: Vec<usize> = Vec::new();
+            let mut e0: usize = 0;
+            while e0 < edge_from.len()
+                invariant { e0 <= edge_from.len() && edge_from.len() == edge_to.len() }
+                decreases { edge_from.len() - e0 }
+            {
+                if edge_from[e0] == ri && work.len() < 100000 {
+                    work.push(edge_to[e0]);
+                }
+                e0 = e0 + 1;
+            }
+            let mut seen: Vec<usize> = Vec::new();
+            let mut steps: usize = 0;
+            let mut found_cycle: u64 = 0;
+            while steps < 2000 && work.len() > 0 && found_cycle == 0
+                invariant { steps <= 2000 }
+                decreases { 2000 - steps }
+            {
+                steps = steps + 1;
+                let cur: usize = work.pop();
+                if cur == ri {
+                    found_cycle = 1;
+                } else {
+                    let mut dup: u64 = 0;
+                    let mut si: usize = 0;
+                    while si < seen.len()
+                        invariant { si <= seen.len() }
+                        decreases { seen.len() - si }
+                    {
+                        if seen[si] == cur { dup = 1; }
+                        si = si + 1;
+                    }
+                    if dup == 0 && seen.len() < 100000 {
+                        seen.push(cur);
+                        let mut e1: usize = 0;
+                        while e1 < edge_from.len()
+                            invariant { e1 <= edge_from.len() && edge_from.len() == edge_to.len() }
+                            decreases { edge_from.len() - e1 }
+                        {
+                            if edge_from[e1] == cur && work.len() < 100000 {
+                                work.push(edge_to[e1]);
+                            }
+                            e1 = e1 + 1;
+                        }
+                    }
+                }
+            }
+            if found_cycle == 1 {
+                let prev_e: u64 = effs[ri];
+                effs[ri] = prev_e | 64;
+            }
+        }
+        ri = ri + 1;
+    }
+    // Transitive call-graph effect closure (fixed-point iteration)
+    let mut iter: usize = 0;
+    while iter < n
+        invariant { iter <= n && effs.len() == n }
+        decreases { n - iter }
+    {
+        let mut e: usize = 0;
+        let mut changed: u64 = 0;
+        while e < edge_from.len()
+            invariant { e <= edge_from.len() && edge_from.len() == edge_to.len() && effs.len() == n }
+            decreases { edge_from.len() - e }
+        {
+            let u: usize = edge_from[e];
+            let v: usize = edge_to[e];
+            if u < n && v < n {
+                let old_e: u64 = effs[u];
+                let new_e: u64 = old_e | effs[v];
+                if new_e != old_e {
+                    effs[u] = new_e;
+                    changed = 1;
+                }
+            }
+            e = e + 1;
+        }
+        if changed == 0 { break; }
+        iter = iter + 1;
+    }
+    // Exact effect check: neither undeclared nor unused declared effects allowed
+    let mut j: usize = 0;
+    while j < n
+        invariant { j <= n && effs.len() == n }
+        decreases { n - j }
+    {
+        let f: AstFn = fs[j];
+        if f.is_spec == 0 {
+            let act: u64 = effs[j];
+            let decl: u64 = f.effects;
+            if (act & decl) != act {
+                if res.err_count == 0 {
+                    let mut m: String = String::from("undeclared effect in: ");
+                    let fn_s: str = f.name.as_str();
+                    let mut k: usize = 0;
+                    while k < fn_s.len()
+                        invariant { k <= fn_s.len() && m.len() <= 1000000 }
+                        decreases { fn_s.len() - k }
+                    {
+                        if m.len() < 1000000 { m.push_byte(fn_s.byte_at(k)); }
+                        k = k + 1;
+                    }
+                    res.msg = m;
+                }
+                res.ok = false;
+                if res.err_count < 1000000 { res.err_count = res.err_count + 1; }
+            }
+            if (decl & act) != decl {
+                if res.err_count == 0 {
+                    let mut m: String = String::from("unused effect in: ");
+                    let fn_s: str = f.name.as_str();
+                    let mut k: usize = 0;
+                    while k < fn_s.len()
+                        invariant { k <= fn_s.len() && m.len() <= 1000000 }
+                        decreases { fn_s.len() - k }
+                    {
+                        if m.len() < 1000000 { m.push_byte(fn_s.byte_at(k)); }
+                        k = k + 1;
+                    }
+                    res.msg = m;
+                }
+                res.ok = false;
+                if res.err_count < 1000000 { res.err_count = res.err_count + 1; }
+            }
+        }
+        j = j + 1;
+    }
+    res
+}

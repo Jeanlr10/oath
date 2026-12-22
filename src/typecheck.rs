@@ -193,6 +193,10 @@ fn collect_callees_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_callees_expr(path, out);
             collect_callees_expr(content, out);
         }
+        ExprKind::FsWriteExe { path, bytes } => {
+            collect_callees_expr(path, out);
+            collect_callees_expr(bytes, out);
+        }
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_callees_expr(lhs, out);
             collect_callees_expr(rhs, out);
@@ -2121,6 +2125,26 @@ impl<'a> Checker<'a> {
                         DiagKind::TypeError,
                         content.span,
                         format!("`fs::write` content expects `str` or `String`, found `{}`", ct),
+                    ));
+                }
+                effects.insert(Effect::IoFs);
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+            }
+            ExprKind::FsWriteExe { path, bytes } => {
+                let pt = self.check_expr(path, env, Some(&Type::Str), ctx, ret_ty, effects);
+                if !matches!(pt.strip_ref(), Type::Str | Type::String) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        path.span,
+                        format!("`fs::write_exe` path expects `str` or `String`, found `{}`", pt),
+                    ));
+                }
+                let bt = self.check_expr(bytes, env, None, ctx, ret_ty, effects);
+                if !matches!(bt.strip_ref(), Type::Vec(inner) if matches!(inner.as_ref(), Type::U8)) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        bytes.span,
+                        format!("`fs::write_exe` bytes expects `Vec<u8>` or `&Vec<u8>`, found `{}`", bt),
                     ));
                 }
                 effects.insert(Effect::IoFs);

@@ -364,10 +364,25 @@ impl<'a> FnVerifier<'a> {
                         } else {
                             fk.clone()
                         };
-                        let ft = Term::Var(fsym);
-                        state.env.insert(fk, ft.clone());
+                        let ft = Term::Var(fsym.clone());
+                        state.env.insert(fk.clone(), ft.clone());
                         field_env.insert(f.name.clone(), ft.clone());
                         add_type_bounds(&ft, &f.ty, &mut state.assumptions);
+                        if matches!(
+                            f.ty.strip_ref(),
+                            Type::Slice(_)
+                                | Type::Vec(_)
+                                | Type::Arena(_)
+                                | Type::Map(_)
+                                | Type::Str
+                                | Type::String
+                        ) {
+                            let flk = format!("{}#len", fk);
+                            let flt = Term::Var(flk.clone());
+                            state.env.insert(flk, flt.clone());
+                            state.env.insert(format!("{}#len", fsym), flt.clone());
+                            add_type_bounds(&flt, &Type::Usize, &mut state.assumptions);
+                        }
                     }
                     for inv in &sdef.invariants {
                         if let Some(form) =
@@ -626,6 +641,31 @@ impl<'a> FnVerifier<'a> {
                     st.env.insert(name.clone(), val.clone());
                     st.var_types.insert(name.clone(), inferred.clone());
                     add_type_bounds(&val, inferred.strip_ref(), &mut st.assumptions);
+                    if matches!(
+                        inferred.strip_ref(),
+                        Type::Slice(_)
+                            | Type::Vec(_)
+                            | Type::Arena(_)
+                            | Type::Map(_)
+                            | Type::Str
+                            | Type::String
+                    ) {
+                        let lk = format!("{}#len", name);
+                        let lt = match &val {
+                            Term::Var(src) => st
+                                .env
+                                .get(&format!("{}#len", src))
+                                .cloned()
+                                .or_else(|| st.env.get(&lk).cloned())
+                                .unwrap_or_else(|| Term::Var(lk.clone())),
+                            _ => st
+                                .env
+                                .get(&lk)
+                                .cloned()
+                                .unwrap_or_else(|| Term::Var(lk.clone())),
+                        };
+                        add_type_bounds(&lt, &Type::Usize, &mut st.assumptions);
+                    }
                     if let Term::Var(ref src) = val {
                         if src != name {
                             if let Some(l) = st.env.get(&format!("{}#len", src)).cloned() {
@@ -1476,6 +1516,21 @@ impl<'a> FnVerifier<'a> {
                 }
                 out
             }
+            ExprKind::FsWriteExe { path, bytes } => {
+                let p_evals = self.verify_expr(path, state, Some(&Type::Str), entry_dec);
+                let mut out = Vec::new();
+                for (st1, _) in p_evals {
+                    for (mut st2, _) in self.verify_expr(bytes, st1, None, entry_dec) {
+                        let rv = self.fresh_var("fs_write_exe");
+                        let tt = Term::Var(format!("{}#tag", rv));
+                        st2.env.insert(format!("{}#tag", rv), tt.clone());
+                        st2.assumptions.push(Formula::Cmp(CmpOp::Ge, tt.clone(), Term::Const(0)));
+                        st2.assumptions.push(Formula::Cmp(CmpOp::Le, tt, Term::Const(1)));
+                        out.push((st2, Term::Var(rv)));
+                    }
+                }
+                out
+            }
             ExprKind::EnvArgs => {
                 let mut st = state;
                 let av = self.fresh_var("env_args");
@@ -1873,7 +1928,10 @@ impl<'a> FnVerifier<'a> {
                         recv_name
                     ),
                 );
-                st.env.insert(len_k, new_len);
+                st.env.insert(len_k, new_len.clone());
+                if let Some(Term::Var(sym)) = st.env.get(&recv_name).cloned() {
+                    st.env.insert(format!("{}#len", sym), new_len);
+                }
                 out.push((st, Term::Const(0)));
             }
             return out;
@@ -1908,7 +1966,10 @@ impl<'a> FnVerifier<'a> {
                         recv_name
                     ),
                 );
-                st.env.insert(len_k, new_len);
+                st.env.insert(len_k, new_len.clone());
+                if let Some(Term::Var(sym)) = st.env.get(&recv_name).cloned() {
+                    st.env.insert(format!("{}#len", sym), new_len);
+                }
                 out.push((st, Term::Const(0)));
             }
             return out;
@@ -1939,7 +2000,10 @@ impl<'a> FnVerifier<'a> {
                 );
                 st.env.insert(format!("{}[{}]", recv_name, old_len), val_term.clone());
                 st.elem_writes.push((recv_name.clone(), old_len.clone(), val_term));
-                st.env.insert(len_k, new_len);
+                st.env.insert(len_k, new_len.clone());
+                if let Some(Term::Var(sym)) = st.env.get(&recv_name).cloned() {
+                    st.env.insert(format!("{}#len", sym), new_len);
+                }
                 out.push((st, Term::Const(0)));
             }
             return out;
@@ -1971,7 +2035,10 @@ impl<'a> FnVerifier<'a> {
                 add_type_bounds(&fv, &elem_ty, &mut st.assumptions);
                 fv
             };
-            st.env.insert(len_k, new_len);
+            st.env.insert(len_k, new_len.clone());
+            if let Some(Term::Var(sym)) = st.env.get(&recv_name).cloned() {
+                st.env.insert(format!("{}#len", sym), new_len);
+            }
             return vec![(st, popped)];
         }
         let v = Term::Var(self.fresh_var("method"));

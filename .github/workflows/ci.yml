@@ -35,3 +35,5 @@ jobs:
           cargo run -- build-elf examples/x86_encoder_verified.oath -o /tmp/oath_x86_elf
           file /tmp/oath_x86_elf
           /tmp/oath_x86_elf
+      - name: Self-hosting fixed-point bootstrap (stage0 -> stage1 -> stage2 == stage3)
+        run: ./scripts/bootstrap.sh

@@ -906,3 +906,181 @@ fn elf64_backend_compiles_and_executes_all_examples() {
     }
     let _ = std::fs::remove_file("/tmp/oath_m2_demo.txt");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn elf64_fs_write_exe_and_enum_equality() {
+    use std::process::Command;
+
+    let src = r#"
+        enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+
+        fn is_same(a: &Color, b: &Color) -> bool
+            ensures { result == (a == b) }
+        {
+            a == b
+        }
+
+        fn build_tiny_exit42() -> Vec<u8>
+            does [alloc]
+            ensures { result.len() == 18 }
+        {
+            let mut b: Vec<u8> = Vec::new();
+            b.push(35);  // '#'
+            b.push(33);  // '!'
+            b.push(47);  // '/'
+            b.push(98);  // 'b'
+            b.push(105); // 'i'
+            b.push(110); // 'n'
+            b.push(47);  // '/'
+            b.push(115); // 's'
+            b.push(104); // 'h'
+            b.push(10);  // '\n'
+            b.push(101); // 'e'
+            b.push(120); // 'x'
+            b.push(105); // 'i'
+            b.push(116); // 't'
+            b.push(32);  // ' '
+            b.push(52);  // '4'
+            b.push(50);  // '2'
+            b.push(10);  // '\n'
+            b
+        }
+
+        fn main()
+            does [alloc, io::fs, io::stdout]
+        {
+            let r: Color = Color::Red;
+            let r2: Color = Color::Red;
+            let g: Color = Color::Green;
+            println(is_same(&r, &r2));
+            println(is_same(&r, &g));
+            println(&r != &g);
+            let b: Vec<u8> = build_tiny_exit42();
+            let res: Result<(), String> = fs::write_exe("/tmp/oath_test_write_exe.sh", &b);
+            println(res.is_ok());
+        }
+    "#;
+    let (elf, _) = oath::compile_to_elf64_src(src).expect("should compile to ELF64");
+    let bin_path = std::env::temp_dir().join(format!("oath_test_exe_eq_{}", std::process::id()));
+    oath::elf64::write_executable(&bin_path, &elf).expect("write ELF64");
+    let out = Command::new(&bin_path).output().expect("run ELF64");
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\nfalse\ntrue\ntrue\n");
+
+    let script_out = Command::new("/tmp/oath_test_write_exe.sh").output().expect("run written exe");
+    let _ = std::fs::remove_file("/tmp/oath_test_write_exe.sh");
+    assert_eq!(script_out.status.code(), Some(42));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn self_hosting_fixed_point_bootstrap() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let stage1 = tmp.join(format!("oath_test_stage1_{}", pid));
+    let stage2 = tmp.join(format!("oath_test_stage2_{}", pid));
+    let stage3 = tmp.join(format!("oath_test_stage3_{}", pid));
+    let ex_bin = tmp.join(format!("oath_test_bootstrap_ex_{}", pid));
+
+    let (elf1, report) = oath::compile_to_elf64_file(Path::new("compiler/main.oath"))
+        .expect("stage0 should verify and compile compiler/main.oath to ELF64");
+    assert!(report.certificates.len() >= 200);
+    oath::elf64::write_executable(&stage1, &elf1).expect("write stage1");
+
+    let s1_out = Command::new(&stage1)
+        .args(["build-elf", "compiler/main.oath", "-o"])
+        .arg(&stage2)
+        .output()
+        .expect("run stage1");
+    let s2_out = if s1_out.status.success() {
+        Some(
+            Command::new(&stage2)
+                .args(["build-elf", "compiler/main.oath", "-o"])
+                .arg(&stage3)
+                .output()
+                .expect("run stage2"),
+        )
+    } else {
+        None
+    };
+
+    let bytes2 = std::fs::read(&stage2).ok();
+    let bytes3 = std::fs::read(&stage3).ok();
+
+    let ex_build = if s2_out.as_ref().is_some_and(|o| o.status.success()) {
+        Some(
+            Command::new(&stage2)
+                .args(["build-elf", "examples/bank_account.oath", "-o"])
+                .arg(&ex_bin)
+                .output()
+                .expect("stage2 build bank_account"),
+        )
+    } else {
+        None
+    };
+
+    let ex_run = if ex_build.as_ref().is_some_and(|o| o.status.success()) {
+        Some(Command::new(&ex_bin).output().expect("run bank_account"))
+    } else {
+        None
+    };
+
+    let rej_out = if s2_out.as_ref().is_some_and(|o| o.status.success()) {
+        Some(
+            Command::new(&stage2)
+                .args(["verify", "examples/rejected_underpromise.oath"])
+                .output()
+                .expect("stage2 verify rejected_underpromise"),
+        )
+    } else {
+        None
+    };
+
+    let _ = std::fs::remove_file(&stage1);
+    let _ = std::fs::remove_file(&stage2);
+    let _ = std::fs::remove_file(&stage3);
+    let _ = std::fs::remove_file(&ex_bin);
+
+    assert!(
+        s1_out.status.success(),
+        "stage1 failed: {}",
+        String::from_utf8_lossy(&s1_out.stderr)
+    );
+    let s2_out = s2_out.unwrap();
+    assert!(
+        s2_out.status.success(),
+        "stage2 failed: {}",
+        String::from_utf8_lossy(&s2_out.stderr)
+    );
+    let bytes2 = bytes2.expect("read stage2");
+    let bytes3 = bytes3.expect("read stage3");
+    assert_eq!(bytes2, bytes3, "fixed point failed: stage2 != stage3");
+
+    let ex_build = ex_build.unwrap();
+    assert!(
+        ex_build.status.success(),
+        "stage2 bank_account build failed: {}",
+        String::from_utf8_lossy(&ex_build.stderr)
+    );
+    let ex_run = ex_run.unwrap();
+    assert!(ex_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ex_run.stdout),
+        "Final balance:\n300\nRemaining headroom:\n200\n"
+    );
+
+    let rej_out = rej_out.unwrap();
+    assert!(
+        !rej_out.status.success(),
+        "stage2 unexpectedly accepted examples/rejected_underpromise.oath"
+    );
+}

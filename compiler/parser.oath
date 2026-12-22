@@ -1,0 +1,1659 @@
+// Oath 1.0 Self-Hosted Parser (alloc + diverge, zero I/O)
+// Flat Vec-indexed AST representation using sentinel 9999999 for "none".
+
+struct AstType {
+    kind: u64,
+    ref_mode: u64,
+    name: String,
+    inner: usize,
+    extra: usize,
+}
+
+struct AstField {
+    name: String,
+    ty: usize,
+}
+
+struct AstStruct {
+    name: String,
+    fields_start: usize,
+    fields_len: usize,
+    invs_start: usize,
+    invs_len: usize,
+}
+
+struct AstVariant {
+    name: String,
+    fields_start: usize,
+    fields_len: usize,
+}
+
+struct AstEnum {
+    name: String,
+    vars_start: usize,
+    vars_len: usize,
+}
+
+struct AstParam {
+    name: String,
+    ty: usize,
+    is_mut: u64,
+}
+
+struct AstFn {
+    name: String,
+    is_spec: u64,
+    params_start: usize,
+    params_len: usize,
+    ret_ty: usize,
+    effects: u64,
+    req_start: usize,
+    req_len: usize,
+    ens_start: usize,
+    ens_len: usize,
+    dec_expr: usize,
+    stmts_start: usize,
+    stmts_len: usize,
+    tail_expr: usize,
+    line: usize,
+}
+
+struct AstArm {
+    pat_kind: u64,
+    int_val: i64,
+    enum_name: String,
+    variant: String,
+    binds_start: usize,
+    binds_len: usize,
+    stmts_start: usize,
+    stmts_len: usize,
+    tail_expr: usize,
+}
+
+struct AstStmt {
+    kind: u64,
+    name: String,
+    name2: String,
+    flag: u64,
+    a: usize,
+    b: usize,
+    start: usize,
+    len: usize,
+    has_dec: u64,
+    line: usize,
+}
+
+struct AstExpr {
+    kind: u64,
+    op: u64,
+    int_val: i64,
+    name: String,
+    name2: String,
+    a: usize,
+    b: usize,
+    c: usize,
+    start: usize,
+    len: usize,
+    s_start: usize,
+    s_len: usize,
+    line: usize,
+}
+
+struct BlockRes {
+    start: usize,
+    len: usize,
+    tail: usize,
+}
+
+struct ArmPat {
+    pat_kind: u64,
+    int_val: i64,
+    enum_name: String,
+    variant: String,
+    binds_start: usize,
+    binds_len: usize,
+}
+
+struct FnClauses {
+    effects: u64,
+    req_start: usize,
+    req_len: usize,
+    ens_start: usize,
+    ens_len: usize,
+    dec_expr: usize,
+}
+
+struct AstProgram {
+    mods: Vec<String>,
+    types: Vec<AstType>,
+    fields: Vec<AstField>,
+    structs: Vec<AstStruct>,
+    variants: Vec<AstVariant>,
+    enums: Vec<AstEnum>,
+    params: Vec<AstParam>,
+    fns: Vec<AstFn>,
+    arms: Vec<AstArm>,
+    stmts: Vec<AstStmt>,
+    exprs: Vec<AstExpr>,
+    idx_pool: Vec<usize>,
+    str_pool: Vec<String>,
+    pos: usize,
+    split_gt: u64,
+    err_count: u64,
+    err_msg: String,
+}
+
+fn new_ast_program() -> AstProgram
+    ensures { result.err_count == 0 && result.pos == 0 }
+{
+    AstProgram {
+        mods: Vec::new(),
+        types: Vec::new(),
+        fields: Vec::new(),
+        structs: Vec::new(),
+        variants: Vec::new(),
+        enums: Vec::new(),
+        params: Vec::new(),
+        fns: Vec::new(),
+        arms: Vec::new(),
+        stmts: Vec::new(),
+        exprs: Vec::new(),
+        idx_pool: Vec::new(),
+        str_pool: Vec::new(),
+        pos: 0,
+        split_gt: 0,
+        err_count: 0,
+        err_msg: String::new(),
+    }
+}
+
+fn set_err(prog: &mut AstProgram, msg: str)
+    does [alloc]
+    ensures { prog.err_count >= old(prog.err_count) && prog.pos == old(prog.pos) }
+{
+    if prog.err_count == 0 {
+        prog.err_msg = String::from(msg);
+    }
+    if prog.err_count < 1000000 {
+        prog.err_count = prog.err_count + 1;
+    }
+}
+
+fn tok_kind(toks: &Vec<Tok>, pos: usize) -> u64
+    ensures { result <= 100 }
+{
+    if pos < toks.len() {
+        let t: Tok = toks[pos];
+        if t.kind <= 100 {
+            return t.kind;
+        }
+        return 99;
+    }
+    0
+}
+
+fn tok_line(toks: &Vec<Tok>, pos: usize) -> usize
+    ensures { result <= 10000000 }
+{
+    if pos < toks.len() {
+        let t: Tok = toks[pos];
+        if t.line <= 10000000 {
+            return t.line;
+        }
+    }
+    0
+}
+
+fn tok_int(toks: &Vec<Tok>, pos: usize) -> i64
+    ensures { result >= -9000000000000000000 && result <= 9000000000000000000 }
+{
+    if pos < toks.len() {
+        let t: Tok = toks[pos];
+        if t.int_val >= -9000000000000000000 && t.int_val <= 9000000000000000000 {
+            return t.int_val;
+        }
+    }
+    0
+}
+
+fn tok_text(toks: &Vec<Tok>, pos: usize) -> String
+    ensures { pos < toks.len() || result.len() == 0 }
+{
+    if pos < toks.len() {
+        let t: Tok = toks[pos];
+        let s: String = t.text;
+        return s;
+    }
+    String::new()
+}
+
+fn p_bump(prog: &mut AstProgram)
+    ensures { prog.pos >= old(prog.pos) }
+{
+    if prog.pos < 10000000 {
+        prog.pos = prog.pos + 1;
+    }
+}
+
+fn p_expect(toks: &Vec<Tok>, prog: &mut AstProgram, want: u64, msg: str)
+    does [alloc]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    if tok_kind(toks, prog.pos) == want {
+        p_bump(prog);
+        return;
+    }
+    set_err(prog, msg);
+}
+
+fn p_ident(toks: &Vec<Tok>, prog: &mut AstProgram) -> String
+    does [alloc]
+    ensures { prog.pos >= old(prog.pos) && (old(prog.pos) < toks.len() || result.len() == 0) }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    if k == 1 || k == 36 {
+        let s: String = tok_text(toks, prog.pos);
+        p_bump(prog);
+        return s;
+    }
+    set_err(prog, "expected identifier");
+    String::new()
+}
+
+fn push_type(prog: &mut AstProgram, ty: AstType) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let mut v: Vec<AstType> = prog.types;
+    let id: usize = v.len();
+    prog.pos = prog.pos;
+    if id < 10000000 {
+        v.push(ty);
+        return id;
+    }
+    0
+}
+
+fn push_expr(prog: &mut AstProgram, e: AstExpr) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let mut v: Vec<AstExpr> = prog.exprs;
+    let id: usize = v.len();
+    prog.pos = prog.pos;
+    if id < 10000000 {
+        v.push(e);
+        return id;
+    }
+    0
+}
+
+fn push_stmt(prog: &mut AstProgram, s: AstStmt) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let mut v: Vec<AstStmt> = prog.stmts;
+    let id: usize = v.len();
+    prog.pos = prog.pos;
+    if id < 10000000 {
+        v.push(s);
+        return id;
+    }
+    0
+}
+
+fn mk_expr(kind: u64, op: u64, iv: i64, name: String, line: usize) -> AstExpr
+    ensures { result.kind == kind }
+{
+    AstExpr {
+        kind: kind, op: op, int_val: iv, name: name, name2: String::new(),
+        a: 9999999, b: 9999999, c: 9999999,
+        start: 0, len: 0, s_start: 0, s_len: 0, line: line,
+    }
+}
+
+fn mk_expr_ab(kind: u64, op: u64, a: usize, b: usize, line: usize) -> AstExpr
+    ensures { result.kind == kind }
+{
+    AstExpr {
+        kind: kind, op: op, int_val: 0, name: String::new(), name2: String::new(),
+        a: a, b: b, c: 9999999,
+        start: 0, len: 0, s_start: 0, s_len: 0, line: line,
+    }
+}
+
+fn mk_stmt(kind: u64, name: String, b: usize, line: usize) -> AstStmt
+    ensures { result.kind == kind }
+{
+    AstStmt {
+        kind: kind, name: name, name2: String::new(), flag: 0,
+        a: 9999999, b: b, start: 0, len: 0, has_dec: 0, line: line,
+    }
+}
+
+fn copy_usize_range(prog: &mut AstProgram, items: &Vec<usize>) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let mut pool: Vec<usize> = prog.idx_pool;
+    let start: usize = pool.len();
+    prog.pos = prog.pos;
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant { i <= items.len() }
+        decreases { items.len() - i }
+    {
+        if pool.len() < 10000000 {
+            pool.push(items[i]);
+        }
+        i = i + 1;
+    }
+    if start <= 10000000 {
+        return start;
+    }
+    0
+}
+
+fn copy_str_range(prog: &mut AstProgram, items: &Vec<String>) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let mut pool: Vec<String> = prog.str_pool;
+    let start: usize = pool.len();
+    prog.pos = prog.pos;
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant { i <= items.len() }
+        decreases { items.len() - i }
+    {
+        if pool.len() < 10000000 {
+            let s: String = items[i];
+            pool.push(s);
+        }
+        i = i + 1;
+    }
+    if start <= 10000000 {
+        return start;
+    }
+    0
+}
+
+fn prim_ty_kind(s: str) -> u64
+    ensures { result <= 20 }
+{
+    if s == "i64" { return 1; }
+    if s == "i32" { return 2; }
+    if s == "u64" { return 3; }
+    if s == "u32" { return 4; }
+    if s == "u8" { return 5; }
+    if s == "usize" { return 6; }
+    if s == "bool" { return 7; }
+    if s == "str" { return 8; }
+    if s == "String" { return 9; }
+    20
+}
+
+fn expect_gt_type(toks: &Vec<Tok>, prog: &mut AstProgram)
+    does [alloc]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    if prog.split_gt == 1 {
+        prog.split_gt = 0;
+        return;
+    }
+    let k: u64 = tok_kind(toks, prog.pos);
+    if k == 80 {
+        p_bump(prog);
+        return;
+    }
+    if k == 83 {
+        p_bump(prog);
+        prog.split_gt = 1;
+        return;
+    }
+    set_err(prog, "expected `>`");
+}
+
+fn parse_type(toks: &Vec<Tok>, prog: &mut AstProgram) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut ref_mode: u64 = 0;
+    if tok_kind(toks, prog.pos) == 87 {
+        p_bump(prog);
+        ref_mode = 1;
+        if tok_kind(toks, prog.pos) == 22 {
+            p_bump(prog);
+            ref_mode = 2;
+        }
+    }
+    if tok_kind(toks, prog.pos) == 50 {
+        p_bump(prog);
+        p_expect(toks, prog, 51, "expected `)` in unit type");
+        return push_type(prog, AstType { kind: 10, ref_mode: ref_mode, name: String::new(), inner: 9999999, extra: 9999999 });
+    }
+    if tok_kind(toks, prog.pos) == 54 {
+        return parse_array_or_slice_type(toks, prog, ref_mode);
+    }
+    let name: String = p_ident(toks, prog);
+    parse_named_type(toks, prog, ref_mode, name)
+}
+
+fn parse_array_or_slice_type(toks: &Vec<Tok>, prog: &mut AstProgram, ref_mode: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let elem: usize = parse_type(toks, prog);
+    if tok_kind(toks, prog.pos) == 57 {
+        p_bump(prog);
+        let alen: i64 = tok_int(toks, prog.pos);
+        p_expect(toks, prog, 2, "expected array length");
+        p_expect(toks, prog, 55, "expected `]`");
+        let mut ex: usize = 0;
+        if alen >= 0 && alen <= 10000000 {
+            ex = alen as usize;
+        }
+        return push_type(prog, AstType { kind: 15, ref_mode: ref_mode, name: String::new(), inner: elem, extra: ex });
+    }
+    p_expect(toks, prog, 55, "expected `]`");
+    push_type(prog, AstType { kind: 14, ref_mode: ref_mode, name: String::new(), inner: elem, extra: 9999999 })
+}
+
+fn parse_generic_one(toks: &Vec<Tok>, prog: &mut AstProgram, kind: u64, ref_mode: u64, name: String) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_expect(toks, prog, 78, "expected `<`");
+    let inner: usize = parse_type(toks, prog);
+    expect_gt_type(toks, prog);
+    push_type(prog, AstType { kind: kind, ref_mode: ref_mode, name: name, inner: inner, extra: 9999999 })
+}
+
+fn parse_named_type(toks: &Vec<Tok>, prog: &mut AstProgram, ref_mode: u64, name: String) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let ns: str = name.as_str();
+    if ns == "Vec" { return parse_generic_one(toks, prog, 13, ref_mode, name); }
+    if ns == "Arena" { return parse_generic_one(toks, prog, 16, ref_mode, name); }
+    if ns == "Map" { return parse_generic_one(toks, prog, 17, ref_mode, name); }
+    if ns == "Option" { return parse_generic_one(toks, prog, 18, ref_mode, name); }
+    if ns == "Result" {
+        p_expect(toks, prog, 78, "expected `<` after Result");
+        let ok_t: usize = parse_type(toks, prog);
+        p_expect(toks, prog, 56, "expected `,` in Result<T, E>");
+        let err_t: usize = parse_type(toks, prog);
+        expect_gt_type(toks, prog);
+        return push_type(prog, AstType { kind: 19, ref_mode: ref_mode, name: name, inner: ok_t, extra: err_t });
+    }
+    let pk: u64 = prim_ty_kind(ns);
+    push_type(prog, AstType { kind: pk, ref_mode: ref_mode, name: name, inner: 9999999, extra: 9999999 })
+}
+
+fn effect_bit(s: str) -> u64
+    ensures { result <= 128 }
+{
+    if s == "io::stdout" || s == "stdout" { return 1; }
+    if s == "io::stderr" || s == "stderr" { return 2; }
+    if s == "io::fs" || s == "fs" { return 4; }
+    if s == "alloc" { return 8; }
+    if s == "env" { return 16; }
+    if s == "exit" { return 32; }
+    if s == "diverge" { return 64; }
+    if s == "panic" { return 128; }
+    0
+}
+
+fn parse_effects(toks: &Vec<Tok>, prog: &mut AstProgram) -> u64
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 255 }
+{
+    p_expect(toks, prog, 54, "expected `[` after `does`");
+    let start_p: usize = prog.pos;
+    let mut mask: u64 = 0;
+    while tok_kind(toks, prog.pos) != 55 && tok_kind(toks, prog.pos) != 0
+        invariant { prog.pos >= start_p && mask <= 255 }
+    {
+        let mut nm: String = p_ident(toks, prog);
+        if tok_kind(toks, prog.pos) == 59 {
+            p_bump(prog);
+            let sub: String = p_ident(toks, prog);
+            if nm.len() < 1000000 {
+                nm.push_str("::");
+                let mut si: usize = 0;
+                while si < sub.len()
+                    invariant { si <= sub.len() && nm.len() <= 2000000 }
+                    decreases { sub.len() - si }
+                {
+                    if nm.len() < 2000000 {
+                        nm.push_byte(sub.byte_at(si));
+                    }
+                    si = si + 1;
+                }
+            }
+        }
+        let bit: u64 = effect_bit(nm.as_str());
+        mask = mask | bit;
+        if tok_kind(toks, prog.pos) == 56 {
+            p_bump(prog);
+        } else {
+            break;
+        }
+    }
+    p_expect(toks, prog, 55, "expected `]` after effects");
+    mask
+}
+
+fn parse_arg_list(toks: &Vec<Tok>, prog: &mut AstProgram) -> Vec<usize>
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.len() <= 10000000 }
+{
+    p_expect(toks, prog, 50, "expected `(`");
+    let start_p: usize = prog.pos;
+    let mut args: Vec<usize> = Vec::new();
+    while tok_kind(toks, prog.pos) != 51 && tok_kind(toks, prog.pos) != 0
+        invariant { prog.pos >= start_p && args.len() <= 10000000 }
+    {
+        let eid: usize = parse_expr(toks, prog);
+        if args.len() < 10000000 {
+            args.push(eid);
+        }
+        if tok_kind(toks, prog.pos) == 56 {
+            p_bump(prog);
+        } else {
+            break;
+        }
+    }
+    p_expect(toks, prog, 51, "expected `)`");
+    args
+}
+
+fn parse_block(toks: &Vec<Tok>, prog: &mut AstProgram) -> BlockRes
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.tail <= 10000000 }
+{
+    p_expect(toks, prog, 52, "expected `{`");
+    let start_p: usize = prog.pos;
+    let mut out: Vec<usize> = Vec::new();
+    let mut tail: usize = 9999999;
+    while tok_kind(toks, prog.pos) != 53 && tok_kind(toks, prog.pos) != 0
+        invariant { prog.pos >= start_p && out.len() <= 10000000 && tail <= 10000000 }
+    {
+        let k: u64 = tok_kind(toks, prog.pos);
+        if k == 21 || k == 25 || k == 26 || k == 34 || k == 19 || k == 20 {
+            let sid: usize = parse_stmt(toks, prog);
+            if out.len() < 10000000 { out.push(sid); }
+        } else {
+            let eid: usize = parse_expr(toks, prog);
+            let nk: u64 = tok_kind(toks, prog.pos);
+            if nk == 75 {
+                let sid: usize = parse_assign_after_lhs(toks, prog, eid);
+                if out.len() < 10000000 { out.push(sid); }
+            } else {
+                if nk == 57 {
+                    p_bump(prog);
+                    let sid: usize = push_stmt(prog, mk_stmt(10, String::new(), eid, tok_line(toks, prog.pos)));
+                    if out.len() < 10000000 { out.push(sid); }
+                } else {
+                    if nk == 53 {
+                        tail = eid;
+                        break;
+                    }
+                    let sid: usize = push_stmt(prog, mk_stmt(10, String::new(), eid, tok_line(toks, prog.pos)));
+                    if out.len() < 10000000 { out.push(sid); }
+                }
+            }
+        }
+    }
+    p_expect(toks, prog, 53, "expected `}`");
+    let start: usize = copy_usize_range(prog, &out);
+    BlockRes { start: start, len: out.len(), tail: tail }
+}
+
+fn parse_assign_after_lhs(toks: &Vec<Tok>, prog: &mut AstProgram, lhs: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let ln: usize = tok_line(toks, prog.pos);
+    p_expect(toks, prog, 75, "expected `=`");
+    let rhs: usize = parse_expr(toks, prog);
+    p_expect(toks, prog, 57, "expected `;`");
+    let es: Vec<AstExpr> = prog.exprs;
+    if lhs < es.len() {
+        let le: AstExpr = es[lhs];
+        let la: usize = le.a;
+        if le.kind == 5 { return push_stmt(prog, mk_stmt(2, le.name, rhs, ln)); }
+        if le.kind == 8 && le.op == 5 {
+            if la < es.len() {
+                let inner: AstExpr = es[la];
+                if inner.kind == 5 { return push_stmt(prog, mk_stmt(2, inner.name, rhs, ln)); }
+            }
+        }
+        if le.kind == 12 {
+            if la < es.len() {
+                let base: AstExpr = es[la];
+                let mut st: AstStmt = mk_stmt(3, base.name, rhs, ln);
+                st.name2 = le.name;
+                return push_stmt(prog, st);
+            }
+        }
+        if le.kind == 13 {
+            if la < es.len() {
+                let base: AstExpr = es[la];
+                let mut st: AstStmt = mk_stmt(4, base.name, rhs, ln);
+                st.a = le.b;
+                return push_stmt(prog, st);
+            }
+        }
+    }
+    push_stmt(prog, mk_stmt(10, String::new(), rhs, ln))
+}
+
+fn parse_stmt(toks: &Vec<Tok>, prog: &mut AstProgram) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    let ln: usize = tok_line(toks, prog.pos);
+    if k == 21 { return parse_let_stmt(toks, prog, ln); }
+    if k == 25 { return parse_while_stmt(toks, prog, ln); }
+    if k == 26 {
+        p_bump(prog);
+        let mut rv: usize = 9999999;
+        if tok_kind(toks, prog.pos) != 57 { rv = parse_expr(toks, prog); }
+        p_expect(toks, prog, 57, "expected `;` after return");
+        return push_stmt(prog, mk_stmt(6, String::new(), rv, ln));
+    }
+    if k == 34 {
+        p_bump(prog);
+        p_expect(toks, prog, 50, "expected `(` after assert");
+        let ae: usize = parse_expr(toks, prog);
+        p_expect(toks, prog, 51, "expected `)`");
+        p_expect(toks, prog, 57, "expected `;`");
+        return push_stmt(prog, mk_stmt(7, String::new(), ae, ln));
+    }
+    if k == 19 {
+        p_bump(prog);
+        p_expect(toks, prog, 57, "expected `;` after break");
+        return push_stmt(prog, mk_stmt(8, String::new(), 9999999, ln));
+    }
+    p_bump(prog);
+    p_expect(toks, prog, 57, "expected `;` after continue");
+    push_stmt(prog, mk_stmt(9, String::new(), 9999999, ln))
+}
+
+fn parse_let_stmt(toks: &Vec<Tok>, prog: &mut AstProgram, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let mut is_mut: u64 = 0;
+    if tok_kind(toks, prog.pos) == 22 {
+        p_bump(prog);
+        is_mut = 1;
+    }
+    let name: String = p_ident(toks, prog);
+    let mut ty_idx: usize = 9999999;
+    if tok_kind(toks, prog.pos) == 58 {
+        p_bump(prog);
+        ty_idx = parse_type(toks, prog);
+    }
+    p_expect(toks, prog, 75, "expected `=` in let");
+    let init: usize = parse_expr(toks, prog);
+    p_expect(toks, prog, 57, "expected `;` after let");
+    let mut st: AstStmt = mk_stmt(1, name, init, ln);
+    st.flag = is_mut;
+    st.a = ty_idx;
+    push_stmt(prog, st)
+}
+
+fn parse_while_stmt(toks: &Vec<Tok>, prog: &mut AstProgram, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let cond: usize = parse_expr_no_struct(toks, prog);
+    let mut has_inv: u64 = 0;
+    let mut has_dec: u64 = 0;
+    let mut dec_e: usize = 9999999;
+    while tok_kind(toks, prog.pos) == 32 || tok_kind(toks, prog.pos) == 33
+    {
+        if tok_kind(toks, prog.pos) == 32 {
+            p_bump(prog);
+            p_expect(toks, prog, 52, "expected `{` after invariant");
+            let _inv: usize = parse_expr(toks, prog);
+            p_expect(toks, prog, 53, "expected `}`");
+            has_inv = 1;
+        } else {
+            p_bump(prog);
+            p_expect(toks, prog, 52, "expected `{` after decreases");
+            dec_e = parse_expr(toks, prog);
+            p_expect(toks, prog, 53, "expected `}`");
+            has_dec = 1;
+        }
+    }
+    let br: BlockRes = parse_block(toks, prog);
+    let mut bstart: usize = br.start;
+    let mut blen: usize = br.len;
+    if br.tail < 9999999 {
+        let mut pool: Vec<usize> = prog.idx_pool;
+        let new_start: usize = pool.len();
+        let mut bi: usize = 0;
+        while bi < blen
+            invariant { bi <= blen }
+            decreases { blen - bi }
+        {
+            if bstart <= 10000000 && bi <= 10000000 {
+                let bp: usize = bstart + bi;
+                if bp < pool.len() && pool.len() < 10000000 {
+                    pool.push(pool[bp]);
+                }
+            }
+            bi = bi + 1;
+        }
+        let tsid: usize = push_stmt(prog, mk_stmt(10, String::new(), br.tail, ln));
+        if pool.len() < 10000000 { pool.push(tsid); }
+        bstart = new_start;
+        if blen < 10000000 { blen = blen + 1; }
+    }
+    let mut st: AstStmt = mk_stmt(5, String::new(), dec_e, ln);
+    st.a = cond;
+    st.flag = has_inv;
+    st.has_dec = has_dec;
+    st.start = bstart;
+    st.len = blen;
+    push_stmt(prog, st)
+}
+
+fn parse_expr(toks: &Vec<Tok>, prog: &mut AstProgram) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    parse_implies(toks, prog, 1)
+}
+
+fn parse_expr_no_struct(toks: &Vec<Tok>, prog: &mut AstProgram) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    parse_implies(toks, prog, 0)
+}
+
+fn parse_implies(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_or(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 64
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_or(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 19, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_or(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_and(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 85
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_and(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 18, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_and(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_cmp(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 84
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_cmp(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 17, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn cmp_op_of(k: u64) -> u64
+    ensures { result <= 16 }
+{
+    if k == 76 { return 11; }
+    if k == 77 { return 12; }
+    if k == 78 { return 13; }
+    if k == 79 { return 14; }
+    if k == 80 { return 15; }
+    if k == 81 { return 16; }
+    0
+}
+
+fn parse_cmp(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let lhs: usize = parse_bitor(toks, prog, allow_st);
+    let op: u64 = cmp_op_of(tok_kind(toks, prog.pos));
+    if op > 0 {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_bitor(toks, prog, allow_st);
+        return push_expr(prog, mk_expr_ab(9, op, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_bitor(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_bitxor(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 88
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_bitxor(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 7, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_bitxor(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_bitand(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 89
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_bitand(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 8, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_bitand(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_shift(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 87
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let rhs: usize = parse_shift(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, 6, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_shift(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_add(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 82 || tok_kind(toks, prog.pos) == 83
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        let mut op: u64 = 9;
+        if tok_kind(toks, prog.pos) == 83 { op = 10; }
+        p_bump(prog);
+        let rhs: usize = parse_add(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, op, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_add(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_mul(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 70 || tok_kind(toks, prog.pos) == 71
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        let mut op: u64 = 1;
+        if tok_kind(toks, prog.pos) == 71 { op = 2; }
+        p_bump(prog);
+        let rhs: usize = parse_mul(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, op, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_mul(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut lhs: usize = parse_cast(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 72 || tok_kind(toks, prog.pos) == 73 || tok_kind(toks, prog.pos) == 74
+        invariant { prog.pos >= start_p && lhs <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        let k: u64 = tok_kind(toks, prog.pos);
+        let mut op: u64 = 3;
+        if k == 73 { op = 4; }
+        if k == 74 { op = 5; }
+        p_bump(prog);
+        let rhs: usize = parse_cast(toks, prog, allow_st);
+        lhs = push_expr(prog, mk_expr_ab(9, op, lhs, rhs, ln));
+    }
+    lhs
+}
+
+fn parse_cast(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut e: usize = parse_unary(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 18
+        invariant { prog.pos >= start_p && e <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        p_bump(prog);
+        let ty_idx: usize = parse_type(toks, prog);
+        e = push_expr(prog, mk_expr_ab(31, 0, e, ty_idx, ln));
+    }
+    e
+}
+
+fn parse_unary(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    let ln: usize = tok_line(toks, prog.pos);
+    if k == 71 {
+        p_bump(prog);
+        let inner: usize = parse_unary(toks, prog, allow_st);
+        return push_expr(prog, mk_expr_ab(8, 1, inner, 9999999, ln));
+    }
+    if k == 86 {
+        p_bump(prog);
+        let inner: usize = parse_unary(toks, prog, allow_st);
+        return push_expr(prog, mk_expr_ab(8, 2, inner, 9999999, ln));
+    }
+    if k == 87 {
+        p_bump(prog);
+        let mut op: u64 = 3;
+        if tok_kind(toks, prog.pos) == 22 { p_bump(prog); op = 4; }
+        let inner: usize = parse_unary(toks, prog, allow_st);
+        return push_expr(prog, mk_expr_ab(8, op, inner, 9999999, ln));
+    }
+    if k == 72 {
+        p_bump(prog);
+        let inner: usize = parse_unary(toks, prog, allow_st);
+        return push_expr(prog, mk_expr_ab(8, 5, inner, 9999999, ln));
+    }
+    parse_postfix(toks, prog, allow_st)
+}
+
+fn parse_postfix(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let mut e: usize = parse_primary(toks, prog, allow_st);
+    let start_p: usize = prog.pos;
+    while tok_kind(toks, prog.pos) == 60 || tok_kind(toks, prog.pos) == 54
+        invariant { prog.pos >= start_p && e <= 10000000 }
+    {
+        let ln: usize = tok_line(toks, prog.pos);
+        if tok_kind(toks, prog.pos) == 60 {
+            p_bump(prog);
+            let nm: String = p_ident(toks, prog);
+            if tok_kind(toks, prog.pos) == 50 {
+                let args: Vec<usize> = parse_arg_list(toks, prog);
+                let start: usize = copy_usize_range(prog, &args);
+                let mut ex: AstExpr = mk_expr(11, 0, 0, nm, ln);
+                ex.a = e; ex.start = start; ex.len = args.len();
+                e = push_expr(prog, ex);
+            } else {
+                let mut ex: AstExpr = mk_expr(12, 0, 0, nm, ln);
+                ex.a = e;
+                e = push_expr(prog, ex);
+            }
+        } else {
+            p_bump(prog);
+            let idx: usize = parse_expr(toks, prog);
+            p_expect(toks, prog, 55, "expected `]`");
+            e = push_expr(prog, mk_expr_ab(13, 0, e, idx, ln));
+        }
+    }
+    e
+}
+
+fn parse_primary(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    let ln: usize = tok_line(toks, prog.pos);
+    if k == 2 {
+        let iv: i64 = tok_int(toks, prog.pos);
+        p_bump(prog);
+        return push_expr(prog, mk_expr(1, 0, iv, String::new(), ln));
+    }
+    if k == 27 { p_bump(prog); return push_expr(prog, mk_expr(2, 0, 1, String::new(), ln)); }
+    if k == 28 { p_bump(prog); return push_expr(prog, mk_expr(2, 0, 0, String::new(), ln)); }
+    if k == 3 {
+        let s: String = tok_text(toks, prog.pos);
+        p_bump(prog);
+        return push_expr(prog, mk_expr(3, 0, 0, s, ln));
+    }
+    if k == 36 { p_bump(prog); return push_expr(prog, mk_expr(6, 0, 0, String::new(), ln)); }
+    if k == 35 {
+        p_bump(prog);
+        p_expect(toks, prog, 50, "expected `(` after old");
+        let inner: usize = parse_expr(toks, prog);
+        p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr_ab(7, 0, inner, 9999999, ln));
+    }
+    parse_primary_2(toks, prog, allow_st, k, ln)
+}
+
+fn parse_primary_2(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64, k: u64, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    if k == 50 {
+        p_bump(prog);
+        if tok_kind(toks, prog.pos) == 51 {
+            p_bump(prog);
+            return push_expr(prog, mk_expr(4, 0, 0, String::new(), ln));
+        }
+        let inner: usize = parse_expr(toks, prog);
+        p_expect(toks, prog, 51, "expected `)`");
+        return inner;
+    }
+    if k == 54 {
+        p_bump(prog);
+        let mut elems: Vec<usize> = Vec::new();
+        while tok_kind(toks, prog.pos) != 55 && tok_kind(toks, prog.pos) != 0
+        {
+            let e: usize = parse_expr(toks, prog);
+            if elems.len() < 10000000 { elems.push(e); }
+            if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+        }
+        p_expect(toks, prog, 55, "expected `]`");
+        let start: usize = copy_usize_range(prog, &elems);
+        let mut ex: AstExpr = mk_expr(16, 0, 0, String::new(), ln);
+        ex.start = start; ex.len = elems.len();
+        return push_expr(prog, ex);
+    }
+    if k == 23 { return parse_if_expr(toks, prog, ln); }
+    if k == 16 { return parse_match_expr(toks, prog, ln); }
+    if k == 12 { return parse_forall_expr(toks, prog, ln); }
+    if k == 1 { return parse_ident_expr(toks, prog, allow_st, ln); }
+    set_err(prog, "unexpected token in expression");
+    p_bump(prog);
+    push_expr(prog, mk_expr(4, 0, 0, String::new(), ln))
+}
+
+fn parse_if_expr(toks: &Vec<Tok>, prog: &mut AstProgram, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let cond: usize = parse_expr_no_struct(toks, prog);
+    let tb: BlockRes = parse_block(toks, prog);
+    let mut e_start: usize = 0;
+    let mut e_len: usize = 0;
+    let mut e_tail: usize = 9999999;
+    if tok_kind(toks, prog.pos) == 24 {
+        p_bump(prog);
+        if tok_kind(toks, prog.pos) == 23 {
+            e_tail = parse_if_expr(toks, prog, tok_line(toks, prog.pos));
+        } else {
+            let eb: BlockRes = parse_block(toks, prog);
+            e_start = eb.start; e_len = eb.len; e_tail = eb.tail;
+        }
+    }
+    let mut ex: AstExpr = mk_expr(32, 0, 0, String::new(), ln);
+    ex.a = cond; ex.b = tb.tail; ex.c = e_tail;
+    ex.start = tb.start; ex.len = tb.len;
+    ex.s_start = e_start; ex.s_len = e_len;
+    push_expr(prog, ex)
+}
+
+fn parse_arm_ident_pat(toks: &Vec<Tok>, prog: &mut AstProgram, nm: String) -> ArmPat
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.pat_kind <= 8 }
+{
+    let ns: str = nm.as_str();
+    let mut binds: Vec<String> = Vec::new();
+    if ns == "_" {
+        return ArmPat { pat_kind: 1, int_val: 0, enum_name: String::new(), variant: String::new(), binds_start: 0, binds_len: 0 };
+    }
+    if ns == "None" {
+        return ArmPat { pat_kind: 5, int_val: 0, enum_name: String::new(), variant: String::new(), binds_start: 0, binds_len: 0 };
+    }
+    if ns == "Some" || ns == "Ok" || ns == "Err" {
+        let mut pk: u64 = 4;
+        if ns == "Ok" { pk = 6; }
+        if ns == "Err" { pk = 7; }
+        p_expect(toks, prog, 50, "expected `(` in pattern");
+        binds.push(p_ident(toks, prog));
+        p_expect(toks, prog, 51, "expected `)` in pattern");
+        let bs: usize = copy_str_range(prog, &binds);
+        return ArmPat { pat_kind: pk, int_val: 0, enum_name: String::new(), variant: String::new(), binds_start: bs, binds_len: binds.len() };
+    }
+    let mut en: String = String::new();
+    let mut vn: String = nm;
+    if tok_kind(toks, prog.pos) == 59 {
+        p_bump(prog);
+        let vn2: String = p_ident(toks, prog);
+        if tok_kind(toks, prog.pos) == 50 {
+            p_bump(prog);
+            while tok_kind(toks, prog.pos) != 51 && tok_kind(toks, prog.pos) != 0
+            {
+                if binds.len() < 10000000 { binds.push(p_ident(toks, prog)); }
+                if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+            }
+            p_expect(toks, prog, 51, "expected `)`");
+        }
+        let bs2: usize = copy_str_range(prog, &binds);
+        return ArmPat { pat_kind: 8, int_val: 0, enum_name: vn, variant: vn2, binds_start: bs2, binds_len: binds.len() };
+    }
+    if tok_kind(toks, prog.pos) == 50 {
+        p_bump(prog);
+        while tok_kind(toks, prog.pos) != 51 && tok_kind(toks, prog.pos) != 0
+        {
+            if binds.len() < 10000000 { binds.push(p_ident(toks, prog)); }
+            if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+        }
+        p_expect(toks, prog, 51, "expected `)`");
+    }
+    let bs: usize = copy_str_range(prog, &binds);
+    ArmPat { pat_kind: 8, int_val: 0, enum_name: en, variant: vn, binds_start: bs, binds_len: binds.len() }
+}
+
+fn parse_arm_pattern(toks: &Vec<Tok>, prog: &mut AstProgram) -> ArmPat
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.pat_kind <= 8 }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    if k == 2 {
+        let iv: i64 = tok_int(toks, prog.pos);
+        p_bump(prog);
+        return ArmPat { pat_kind: 2, int_val: iv, enum_name: String::new(), variant: String::new(), binds_start: 0, binds_len: 0 };
+    }
+    if k == 27 {
+        p_bump(prog);
+        return ArmPat { pat_kind: 3, int_val: 1, enum_name: String::new(), variant: String::new(), binds_start: 0, binds_len: 0 };
+    }
+    if k == 28 {
+        p_bump(prog);
+        return ArmPat { pat_kind: 3, int_val: 0, enum_name: String::new(), variant: String::new(), binds_start: 0, binds_len: 0 };
+    }
+    let nm: String = p_ident(toks, prog);
+    parse_arm_ident_pat(toks, prog, nm)
+}
+
+fn parse_match_arm(toks: &Vec<Tok>, prog: &mut AstProgram) -> AstArm
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.pat_kind <= 8 }
+{
+    let pat: ArmPat = parse_arm_pattern(toks, prog);
+    p_expect(toks, prog, 63, "expected `=>` in match arm");
+    if tok_kind(toks, prog.pos) == 52 {
+        let br: BlockRes = parse_block(toks, prog);
+        return AstArm {
+            pat_kind: pat.pat_kind, int_val: pat.int_val, enum_name: pat.enum_name, variant: pat.variant,
+            binds_start: pat.binds_start, binds_len: pat.binds_len,
+            stmts_start: br.start, stmts_len: br.len, tail_expr: br.tail,
+        };
+    }
+    let tail: usize = parse_expr(toks, prog);
+    if tok_kind(toks, prog.pos) == 56 { p_bump(prog); }
+    AstArm {
+        pat_kind: pat.pat_kind, int_val: pat.int_val, enum_name: pat.enum_name, variant: pat.variant,
+        binds_start: pat.binds_start, binds_len: pat.binds_len,
+        stmts_start: 0, stmts_len: 0, tail_expr: tail,
+    }
+}
+
+fn parse_match_expr(toks: &Vec<Tok>, prog: &mut AstProgram, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let scrut: usize = parse_expr_no_struct(toks, prog);
+    p_expect(toks, prog, 52, "expected `{` after match scrutinee");
+    let mut local_arms: Vec<AstArm> = Vec::new();
+    while tok_kind(toks, prog.pos) != 53 && tok_kind(toks, prog.pos) != 0
+    {
+        let arm: AstArm = parse_match_arm(toks, prog);
+        if local_arms.len() < 10000000 { local_arms.push(arm); }
+        if tok_kind(toks, prog.pos) == 56 { p_bump(prog); }
+    }
+    p_expect(toks, prog, 53, "expected `}` after match");
+    let mut pool: Vec<AstArm> = prog.arms;
+    let start: usize = pool.len();
+    let mut i: usize = 0;
+    while i < local_arms.len()
+        invariant { i <= local_arms.len() }
+        decreases { local_arms.len() - i }
+    {
+        if pool.len() < 10000000 { pool.push(local_arms[i]); }
+        i = i + 1;
+    }
+    let mut ex: AstExpr = mk_expr(33, 0, 0, String::new(), ln);
+    ex.a = scrut; ex.start = start; ex.len = local_arms.len();
+    push_expr(prog, ex)
+}
+
+fn parse_forall_expr(toks: &Vec<Tok>, prog: &mut AstProgram, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_bump(prog);
+    let vname: String = p_ident(toks, prog);
+    p_expect(toks, prog, 13, "expected `in` in forall");
+    let lo: usize = parse_add(toks, prog, 0);
+    p_expect(toks, prog, 61, "expected `..` in forall");
+    let hi: usize = parse_add(toks, prog, 0);
+    p_expect(toks, prog, 52, "expected `{` in forall");
+    let body: usize = parse_expr(toks, prog);
+    p_expect(toks, prog, 53, "expected `}` in forall");
+    let mut ex: AstExpr = mk_expr(34, 0, 0, vname, ln);
+    ex.a = lo; ex.b = hi; ex.c = body;
+    push_expr(prog, ex)
+}
+
+fn parse_ident_expr(toks: &Vec<Tok>, prog: &mut AstProgram, allow_st: u64, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let name: String = tok_text(toks, prog.pos);
+    p_bump(prog);
+    if tok_kind(toks, prog.pos) == 59 {
+        p_bump(prog);
+        let assoc: String = p_ident(toks, prog);
+        return parse_path_expr(toks, prog, name, assoc, ln);
+    }
+    if tok_kind(toks, prog.pos) == 50 {
+        let args: Vec<usize> = parse_arg_list(toks, prog);
+        return build_call_expr(prog, name, &args, ln);
+    }
+    if allow_st == 1 && tok_kind(toks, prog.pos) == 52 {
+        return parse_struct_lit(toks, prog, name, ln);
+    }
+    if name.as_str() == "None" { return push_expr(prog, mk_expr(23, 0, 0, String::new(), ln)); }
+    push_expr(prog, mk_expr(5, 0, 0, name, ln))
+}
+
+fn build_call_expr(prog: &mut AstProgram, name: String, args: &Vec<usize>, ln: usize) -> usize
+    does [alloc]
+    ensures { prog.pos == old(prog.pos) && result <= 10000000 }
+{
+    let ns: str = name.as_str();
+    if args.len() == 1 {
+        let a0: usize = args[0];
+        if ns == "Some" { return push_expr(prog, mk_expr_ab(22, 0, a0, 9999999, ln)); }
+        if ns == "Ok" { return push_expr(prog, mk_expr_ab(24, 0, a0, 9999999, ln)); }
+        if ns == "Err" { return push_expr(prog, mk_expr_ab(25, 0, a0, 9999999, ln)); }
+    }
+    let start: usize = copy_usize_range(prog, args);
+    let mut ex: AstExpr = mk_expr(10, 0, 0, name, ln);
+    ex.start = start; ex.len = args.len();
+    push_expr(prog, ex)
+}
+
+fn parse_path_expr(toks: &Vec<Tok>, prog: &mut AstProgram, ns_name: String, assoc: String, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let nss: str = ns_name.as_str();
+    let ass: str = assoc.as_str();
+    if nss == "Vec" && ass == "new" {
+        p_expect(toks, prog, 50, "expected `(`"); p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr(17, 0, 0, String::new(), ln));
+    }
+    if nss == "String" && ass == "new" {
+        p_expect(toks, prog, 50, "expected `(`"); p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr(18, 0, 0, String::new(), ln));
+    }
+    if nss == "String" && ass == "from" {
+        let args: Vec<usize> = parse_arg_list(toks, prog);
+        let mut a0: usize = 9999999;
+        if args.len() >= 1 { a0 = args[0]; }
+        return push_expr(prog, mk_expr_ab(19, 0, a0, 9999999, ln));
+    }
+    if nss == "Arena" && ass == "new" {
+        p_expect(toks, prog, 50, "expected `(`"); p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr(20, 0, 0, String::new(), ln));
+    }
+    if nss == "Map" && ass == "new" {
+        p_expect(toks, prog, 50, "expected `(`"); p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr(21, 0, 0, String::new(), ln));
+    }
+    parse_path_expr_2(toks, prog, ns_name, assoc, ln)
+}
+
+fn parse_path_expr_2(toks: &Vec<Tok>, prog: &mut AstProgram, ns_name: String, assoc: String, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    let nss: str = ns_name.as_str();
+    let ass: str = assoc.as_str();
+    if nss == "fs" {
+        let args: Vec<usize> = parse_arg_list(toks, prog);
+        let mut a0: usize = 9999999;
+        let mut a1: usize = 9999999;
+        if args.len() >= 1 { a0 = args[0]; }
+        if args.len() >= 2 { a1 = args[1]; }
+        if ass == "read_to_string" { return push_expr(prog, mk_expr_ab(26, 0, a0, 9999999, ln)); }
+        if ass == "write" { return push_expr(prog, mk_expr_ab(27, 0, a0, a1, ln)); }
+        if ass == "write_exe" { return push_expr(prog, mk_expr_ab(28, 0, a0, a1, ln)); }
+    }
+    if nss == "env" && ass == "args" {
+        p_expect(toks, prog, 50, "expected `(`"); p_expect(toks, prog, 51, "expected `)`");
+        return push_expr(prog, mk_expr(29, 0, 0, String::new(), ln));
+    }
+    if nss == "process" && ass == "exit" {
+        let args: Vec<usize> = parse_arg_list(toks, prog);
+        let mut a0: usize = 9999999;
+        if args.len() >= 1 { a0 = args[0]; }
+        return push_expr(prog, mk_expr_ab(30, 0, a0, 9999999, ln));
+    }
+    let mut args: Vec<usize> = Vec::new();
+    if tok_kind(toks, prog.pos) == 50 { args = parse_arg_list(toks, prog); }
+    let start: usize = copy_usize_range(prog, &args);
+    let mut ex: AstExpr = mk_expr(15, 0, 0, ns_name, ln);
+    ex.name2 = assoc; ex.start = start; ex.len = args.len();
+    push_expr(prog, ex)
+}
+
+fn parse_struct_lit(toks: &Vec<Tok>, prog: &mut AstProgram, name: String, ln: usize) -> usize
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result <= 10000000 }
+{
+    p_expect(toks, prog, 52, "expected `{`");
+    let mut fnames: Vec<String> = Vec::new();
+    let mut fexprs: Vec<usize> = Vec::new();
+    while tok_kind(toks, prog.pos) != 53 && tok_kind(toks, prog.pos) != 0
+    {
+        let fnm: String = p_ident(toks, prog);
+        p_expect(toks, prog, 58, "expected `:` in struct literal");
+        let fe: usize = parse_expr(toks, prog);
+        if fnames.len() < 10000000 { fnames.push(fnm); }
+        if fexprs.len() < 10000000 { fexprs.push(fe); }
+        if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+    }
+    p_expect(toks, prog, 53, "expected `}`");
+    let ss: usize = copy_str_range(prog, &fnames);
+    let es: usize = copy_usize_range(prog, &fexprs);
+    let mut ex: AstExpr = mk_expr(14, 0, 0, name, ln);
+    ex.s_start = ss; ex.s_len = fnames.len(); ex.start = es; ex.len = fexprs.len();
+    push_expr(prog, ex)
+}
+
+fn parse_struct_decl(toks: &Vec<Tok>, prog: &mut AstProgram)
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    p_bump(prog);
+    let name: String = p_ident(toks, prog);
+    let mut invs: Vec<usize> = Vec::new();
+    while tok_kind(toks, prog.pos) == 32
+    {
+        p_bump(prog);
+        p_expect(toks, prog, 52, "expected `{`");
+        let ie: usize = parse_expr(toks, prog);
+        p_expect(toks, prog, 53, "expected `}`");
+        if invs.len() < 10000000 { invs.push(ie); }
+    }
+    p_expect(toks, prog, 52, "expected `{`");
+    let mut local_f: Vec<AstField> = Vec::new();
+    while tok_kind(toks, prog.pos) != 53 && tok_kind(toks, prog.pos) != 0
+    {
+        if tok_kind(toks, prog.pos) == 32 {
+            p_bump(prog);
+            p_expect(toks, prog, 52, "expected `{`");
+            let ie2: usize = parse_expr(toks, prog);
+            p_expect(toks, prog, 53, "expected `}`");
+            if invs.len() < 10000000 { invs.push(ie2); }
+            if tok_kind(toks, prog.pos) == 56 { p_bump(prog); }
+        } else {
+            let fnm: String = p_ident(toks, prog);
+            p_expect(toks, prog, 58, "expected `:`");
+            let ty_idx: usize = parse_type(toks, prog);
+            if local_f.len() < 10000000 { local_f.push(AstField { name: fnm, ty: ty_idx }); }
+            if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+        }
+    }
+    p_expect(toks, prog, 53, "expected `}`");
+    let mut fp: Vec<AstField> = prog.fields;
+    let fstart: usize = fp.len();
+    let mut i: usize = 0;
+    while i < local_f.len()
+        invariant { i <= local_f.len() }
+        decreases { local_f.len() - i }
+    {
+        if fp.len() < 10000000 { fp.push(local_f[i]); }
+        i = i + 1;
+    }
+    let istart: usize = copy_usize_range(prog, &invs);
+    let mut sp: Vec<AstStruct> = prog.structs;
+    if sp.len() < 10000000 {
+        sp.push(AstStruct { name: name, fields_start: fstart, fields_len: local_f.len(), invs_start: istart, invs_len: invs.len() });
+    }
+}
+
+fn parse_enum_decl(toks: &Vec<Tok>, prog: &mut AstProgram)
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    p_bump(prog);
+    let name: String = p_ident(toks, prog);
+    p_expect(toks, prog, 52, "expected `{`");
+    let mut local_v: Vec<AstVariant> = Vec::new();
+    while tok_kind(toks, prog.pos) != 53 && tok_kind(toks, prog.pos) != 0
+    {
+        let vn: String = p_ident(toks, prog);
+        let mut ftys: Vec<usize> = Vec::new();
+        if tok_kind(toks, prog.pos) == 50 {
+            p_bump(prog);
+            while tok_kind(toks, prog.pos) != 51 && tok_kind(toks, prog.pos) != 0
+            {
+                let tid: usize = parse_type(toks, prog);
+                if ftys.len() < 10000000 { ftys.push(tid); }
+                if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+            }
+            p_expect(toks, prog, 51, "expected `)`");
+        }
+        let fstart: usize = copy_usize_range(prog, &ftys);
+        if local_v.len() < 10000000 {
+            local_v.push(AstVariant { name: vn, fields_start: fstart, fields_len: ftys.len() });
+        }
+        if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+    }
+    p_expect(toks, prog, 53, "expected `}`");
+    let mut vp: Vec<AstVariant> = prog.variants;
+    let vstart: usize = vp.len();
+    let mut i: usize = 0;
+    while i < local_v.len()
+        invariant { i <= local_v.len() }
+        decreases { local_v.len() - i }
+    {
+        if vp.len() < 10000000 { vp.push(local_v[i]); }
+        i = i + 1;
+    }
+    let mut ep: Vec<AstEnum> = prog.enums;
+    if ep.len() < 10000000 {
+        ep.push(AstEnum { name: name, vars_start: vstart, vars_len: local_v.len() });
+    }
+}
+
+fn parse_fn_params(toks: &Vec<Tok>, prog: &mut AstProgram) -> Vec<AstParam>
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.len() <= 10000000 }
+{
+    p_expect(toks, prog, 50, "expected `(`");
+    let start_p: usize = prog.pos;
+    let mut local_p: Vec<AstParam> = Vec::new();
+    while tok_kind(toks, prog.pos) != 51 && tok_kind(toks, prog.pos) != 0
+        invariant { prog.pos >= start_p && local_p.len() <= 10000000 }
+    {
+        let pn: String = p_ident(toks, prog);
+        p_expect(toks, prog, 58, "expected `:`");
+        let pty: usize = parse_type(toks, prog);
+        let ts: Vec<AstType> = prog.types;
+        let mut is_m: u64 = 0;
+        if pty < ts.len() {
+            let tinfo: AstType = ts[pty];
+            if tinfo.ref_mode == 2 { is_m = 1; }
+        }
+        if local_p.len() < 10000000 { local_p.push(AstParam { name: pn, ty: pty, is_mut: is_m }); }
+        if tok_kind(toks, prog.pos) == 56 { p_bump(prog); } else { break; }
+    }
+    p_expect(toks, prog, 51, "expected `)`");
+    local_p
+}
+
+fn parse_fn_clauses(toks: &Vec<Tok>, prog: &mut AstProgram) -> FnClauses
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) && result.effects <= 255 }
+{
+    let start_p: usize = prog.pos;
+    let mut effs: u64 = 0;
+    let mut reqs: Vec<usize> = Vec::new();
+    let mut enss: Vec<usize> = Vec::new();
+    let mut dec_e: usize = 9999999;
+    while tok_kind(toks, prog.pos) == 31 || tok_kind(toks, prog.pos) == 29 || tok_kind(toks, prog.pos) == 30 || tok_kind(toks, prog.pos) == 33
+        invariant { prog.pos >= start_p && effs <= 255 && reqs.len() <= 10000000 && enss.len() <= 10000000 }
+    {
+        let ck: u64 = tok_kind(toks, prog.pos);
+        p_bump(prog);
+        if ck == 31 {
+            effs = effs | parse_effects(toks, prog);
+        } else {
+            p_expect(toks, prog, 52, "expected `{` in contract");
+            let ce: usize = parse_expr(toks, prog);
+            p_expect(toks, prog, 53, "expected `}`");
+            if ck == 29 && reqs.len() < 10000000 { reqs.push(ce); }
+            if ck == 30 && enss.len() < 10000000 { enss.push(ce); }
+            if ck == 33 { dec_e = ce; }
+        }
+    }
+    let rstart: usize = copy_usize_range(prog, &reqs);
+    let estart: usize = copy_usize_range(prog, &enss);
+    FnClauses {
+        effects: effs, req_start: rstart, req_len: reqs.len(),
+        ens_start: estart, ens_len: enss.len(), dec_expr: dec_e,
+    }
+}
+
+fn parse_fn_decl(toks: &Vec<Tok>, prog: &mut AstProgram, is_spec: u64)
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    let ln: usize = tok_line(toks, prog.pos);
+    p_bump(prog);
+    let name: String = p_ident(toks, prog);
+    let local_p: Vec<AstParam> = parse_fn_params(toks, prog);
+    let mut ret_ty: usize = push_type(prog, AstType { kind: 10, ref_mode: 0, name: String::new(), inner: 9999999, extra: 9999999 });
+    if tok_kind(toks, prog.pos) == 62 {
+        p_bump(prog);
+        ret_ty = parse_type(toks, prog);
+    }
+    let cl: FnClauses = parse_fn_clauses(toks, prog);
+    let br: BlockRes = parse_block(toks, prog);
+    let mut pp: Vec<AstParam> = prog.params;
+    let pstart: usize = pp.len();
+    let mut i: usize = 0;
+    while i < local_p.len()
+        invariant { i <= local_p.len() }
+        decreases { local_p.len() - i }
+    {
+        if pp.len() < 10000000 { pp.push(local_p[i]); }
+        i = i + 1;
+    }
+    let mut fp: Vec<AstFn> = prog.fns;
+    if fp.len() < 10000000 {
+        fp.push(AstFn {
+            name: name, is_spec: is_spec,
+            params_start: pstart, params_len: local_p.len(),
+            ret_ty: ret_ty, effects: cl.effects,
+            req_start: cl.req_start, req_len: cl.req_len,
+            ens_start: cl.ens_start, ens_len: cl.ens_len,
+            dec_expr: cl.dec_expr,
+            stmts_start: br.start, stmts_len: br.len,
+            tail_expr: br.tail, line: ln,
+        });
+    }
+}
+
+fn parse_top_item(toks: &Vec<Tok>, prog: &mut AstProgram)
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    let k: u64 = tok_kind(toks, prog.pos);
+    if k == 17 {
+        p_bump(prog);
+        let mname: String = p_ident(toks, prog);
+        p_expect(toks, prog, 57, "expected `;` after mod");
+        let mut mp: Vec<String> = prog.mods;
+        if mp.len() < 10000000 { mp.push(mname); }
+        return;
+    }
+    if k == 14 { parse_struct_decl(toks, prog); return; }
+    if k == 15 { parse_enum_decl(toks, prog); return; }
+    if k == 11 {
+        p_bump(prog);
+        if tok_kind(toks, prog.pos) == 10 {
+            parse_fn_decl(toks, prog, 1);
+            return;
+        }
+        set_err(prog, "expected `fn` after `spec`");
+        p_bump(prog);
+        return;
+    }
+    if k == 10 { parse_fn_decl(toks, prog, 0); return; }
+    set_err(prog, "unexpected top-level token");
+    p_bump(prog);
+}
+
+fn parse_tokens(toks: &Vec<Tok>, prog: &mut AstProgram)
+    does [alloc, diverge]
+    ensures { prog.pos >= old(prog.pos) }
+{
+    let orig_p: usize = prog.pos;
+    prog.pos = 0;
+    while tok_kind(toks, prog.pos) != 0
+        invariant { prog.pos >= 0 }
+    {
+        parse_top_item(toks, prog);
+    }
+    if prog.pos < orig_p {
+        prog.pos = orig_p;
+    }
+}

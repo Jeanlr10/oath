@@ -15,7 +15,7 @@
 | Rejects unused `&mut` parameters | Warning | Allowed | **Hard error (`UnderpromiseError`)** |
 | Compile-time overflow / div-0 / bounds proofs | No (runtime panic) | With proofs | **Yes (built-in linear-arithmetic SMT)** |
 | Growable `Vec<T>` tracked with `does [alloc]` | Implicit heap | Stdlib | **Yes (`push` requires `alloc`, `pop` proves `len > 0`)** |
-| Native executable output | `rustc` | Verified backend | **`oathc build` (via `rustc -O`)** |
+| Native executable output | `rustc` | Verified backend | **`oathc build-elf` (standalone x86-64 ELF64, zero `rustc`/`libc`) & `oathc build` (via `rustc -O`)** |
 
 ## What Oath Guarantees
 
@@ -131,13 +131,39 @@ fn collatz_bounded_steps(start: u64) -> u64
 }
 ```
 
+## Oath 1.0 — Self-Hosting Fixed-Point Compiler
+
+Oath 1.0 includes a self-hosting compiler written in Oath itself (`compiler/*.oath`), targeting a direct x86-64 Linux ELF64 backend with zero `rustc`, `gcc`, `ld`, or `libc` dependency:
+
+```text
+stage0 (Rust oathc) ──► compiles compiler/main.oath ──► stage1 (ELF64)
+stage1              ──► compiles compiler/main.oath ──► stage2 (ELF64)
+stage2              ──► compiles compiler/main.oath ──► stage3 (ELF64)
+Assert: sha256(stage2) == sha256(stage3)
+```
+
+All 227 functions (6,538 proof obligations) pass Stage 0 verification with zero underpromising, and only `compiler/main.oath` declares OS I/O effects:
+
+- `compiler/lexer.oath` — *pure + `alloc`, zero I/O*
+- `compiler/parser.oath` — *`alloc` + `diverge`, zero I/O*
+- `compiler/checker.oath` — *pure + `alloc`, zero I/O*
+- `compiler/backend_x86.oath` — *`alloc` + `diverge`, zero I/O*
+- `compiler/main.oath` — *only module with `io::fs`, `io::stdout`, `io::stderr`, `env`, `exit`*
+
+Run the reproducible fixed-point bootstrap (builds Stage 0 → 1 → 2 → 3, checks `sha256(stage2) == sha256(stage3)`, executes examples with Stage 2, and verifies `examples/rejected_underpromise.oath` is rejected):
+
+```bash
+./scripts/bootstrap.sh
+```
+
 ## Oath 1.0 Roadmap
 
-We are working toward a **fixed-point self-hosting Oath compiler** targeting a **direct x86-64 Linux ELF backend** — see [ROADMAP.md](ROADMAP.md).
+All five milestones toward the **fixed-point self-hosting Oath compiler** are complete — see [ROADMAP.md](ROADMAP.md).
 - **Milestone 1** *(Complete)*: `enum`, exhaustive `match`, `String`/byte ops, verified `as` casts, `break`/`continue`, multi-file `mod`, and `result.field` in `ensures`.
 - **Milestone 2** *(Complete)*: `io::fs`, `io::stderr`, `env`, `exit`, verified `Option<T>`/`Result<T, E>` (with compile-time checked `.unwrap()`), `Arena<T>`, and deterministic `Map<V>`.
 - **Milestone 3** *(Complete)*: `spec fn` pure specification helpers, bounded `forall i in lo..hi { P }` quantifiers, bitwise/shift operators (`&`, `|`, `^`, `<<`, `>>`), and hex/binary literals with sound SMT proofs.
 - **Milestone 4** *(Complete)*: Direct x86-64 Linux ELF64 backend (`oathc build-elf` & `oathc emit-mir`) with zero `rustc`/`gcc`/`ld`/`libc` dependency.
+- **Milestone 5** *(Complete)*: Self-hosting compiler (`compiler/{lexer,parser,checker,backend_x86,main}.oath`) with reproducible fixed-point bootstrap (`sha256(stage2) == sha256(stage3)`).
 
 ## For AI Agents
 

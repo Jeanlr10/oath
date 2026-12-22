@@ -607,6 +607,13 @@ impl RustEmitter {
                 self.emit_expr(content);
                 self.out.push_str(").map_err(|e| e.to_string())");
             }
+            ExprKind::FsWriteExe { path, bytes } => {
+                self.out.push_str("{ let _p = ");
+                self.emit_expr(path);
+                self.out.push_str("; let _b: &[u8] = ");
+                self.emit_expr(bytes);
+                self.out.push_str("; std::fs::write(&_p, _b).and_then(|()| { #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&_p, std::fs::Permissions::from_mode(0o755))?; } Ok(()) }).map_err(|e| e.to_string()) }");
+            }
             ExprKind::EnvArgs => {
                 self.out.push_str("std::env::args().collect::<Vec<String>>()");
             }

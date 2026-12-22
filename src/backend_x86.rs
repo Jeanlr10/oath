@@ -33,6 +33,7 @@ struct RuntimeLabels {
     map_contains: Label,
     map_get: Label,
     fs_write: Label,
+    fs_write_exe: Label,
     fs_read: Label,
     env_args: Label,
 }
@@ -141,6 +142,7 @@ fn assemble_program(mir: &MirProgram, data_vaddr: u64) -> (Vec<u8>, DataLayout) 
         map_contains: a.new_label(),
         map_get: a.new_label(),
         fs_write: a.new_label(),
+        fs_write_exe: a.new_label(),
         fs_read: a.new_label(),
         env_args: a.new_label(),
     };
@@ -609,6 +611,12 @@ fn emit_inst(
             a.mov_load_disp(Reg::Rdi, Reg::Rbp, slot_disp(*path));
             a.mov_load_disp(Reg::Rsi, Reg::Rbp, slot_disp(*content));
             a.call_label(rt.fs_write);
+            a.mov_store_disp(Reg::Rbp, slot_disp(*dst), Reg::Rax);
+        }
+        MirInst::FsWriteExe { dst, path, bytes } => {
+            a.mov_load_disp(Reg::Rdi, Reg::Rbp, slot_disp(*path));
+            a.mov_load_disp(Reg::Rsi, Reg::Rbp, slot_disp(*bytes));
+            a.call_label(rt.fs_write_exe);
             a.mov_store_disp(Reg::Rbp, slot_disp(*dst), Reg::Rax);
         }
         MirInst::EnvArgs { dst } => {
@@ -1232,6 +1240,81 @@ fn emit_runtime(a: &mut Assembler, rt: &RuntimeLabels, data: &DataLayout) {
     a.mov_store_disp(Reg::Rax, 0, Reg::Rcx);
     a.mov_ri64(Reg::Rcx, data.io_err_hdr_vaddr as i64);
     a.mov_store_disp(Reg::Rax, 8, Reg::Rcx);
+    a.pop(Reg::R12);
+    a.pop(Reg::Rbx);
+    a.ret();
+
+    // === __rt_fs_write_exe(rdi = path_hdr, rsi = vec_u8_hdr) -> rax (Result<(), String>) ===
+    a.bind_label(rt.fs_write_exe);
+    a.push(Reg::Rbx);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    a.push(Reg::R15);
+    a.mov_rr(Reg::R12, Reg::Rsi); // vec_hdr
+    a.call_label(rt.str_to_cstr);
+    a.mov_rr(Reg::R15, Reg::Rax); // cstr path
+    a.mov_load_disp(Reg::R13, Reg::R12, 0); // len
+    a.mov_load_disp(Reg::R14, Reg::R12, 16); // qword data_ptr
+    // openat(AT_FDCWD=-100, cstr, O_WRONLY|O_CREAT|O_TRUNC=577, 0o755=493)
+    a.mov_ri64(Reg::Rdi, -100);
+    a.mov_rr(Reg::Rsi, Reg::R15);
+    a.mov_ri32(Reg::Rdx, 577);
+    a.mov_ri32(Reg::R10, 493);
+    a.mov_ri32(Reg::Rax, 257);
+    a.syscall();
+    a.cmp_ri32(Reg::Rax, 0);
+    let fwe_err = a.new_label();
+    a.jcc(Cond::L, fwe_err);
+    a.mov_rr(Reg::Rbx, Reg::Rax); // fd
+    // Allocate packed byte buffer of size max(len, 8)
+    a.mov_rr(Reg::Rdi, Reg::R13);
+    a.add_ri32(Reg::Rdi, 8);
+    a.call_label(rt.alloc);
+    a.mov_rr(Reg::R15, Reg::Rax); // packed buf
+    a.xor_rr(Reg::Rcx, Reg::Rcx); // i
+    let fwe_pack = a.new_label();
+    let fwe_pack_done = a.new_label();
+    a.bind_label(fwe_pack);
+    a.cmp_rr(Reg::Rcx, Reg::R13);
+    a.jcc(Cond::Ae, fwe_pack_done);
+    a.mov_load_idx8(Reg::Rdx, Reg::R14, Reg::Rcx);
+    a.mov_store_m8(Reg::R15, Reg::Rcx, Reg::Rdx);
+    a.add_ri32(Reg::Rcx, 1);
+    a.jmp(fwe_pack);
+    a.bind_label(fwe_pack_done);
+    // write_all(fd, packed_buf, len)
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rr(Reg::Rsi, Reg::R15);
+    a.mov_rr(Reg::Rdx, Reg::R13);
+    a.call_label(rt.write_all);
+    // close(fd)
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_ri32(Reg::Rax, 3);
+    a.syscall();
+    // Return Ok(()) -> [tag=1, payload=0]
+    a.mov_ri64(Reg::Rdi, 16);
+    a.call_label(rt.alloc);
+    a.mov_ri32(Reg::Rcx, 1);
+    a.mov_store_disp(Reg::Rax, 0, Reg::Rcx);
+    a.xor_rr(Reg::Rcx, Reg::Rcx);
+    a.mov_store_disp(Reg::Rax, 8, Reg::Rcx);
+    a.pop(Reg::R15);
+    a.pop(Reg::R14);
+    a.pop(Reg::R13);
+    a.pop(Reg::R12);
+    a.pop(Reg::Rbx);
+    a.ret();
+    a.bind_label(fwe_err);
+    a.mov_ri64(Reg::Rdi, 16);
+    a.call_label(rt.alloc);
+    a.xor_rr(Reg::Rcx, Reg::Rcx);
+    a.mov_store_disp(Reg::Rax, 0, Reg::Rcx);
+    a.mov_ri64(Reg::Rcx, data.io_err_hdr_vaddr as i64);
+    a.mov_store_disp(Reg::Rax, 8, Reg::Rcx);
+    a.pop(Reg::R15);
+    a.pop(Reg::R14);
+    a.pop(Reg::R13);
     a.pop(Reg::R12);
     a.pop(Reg::Rbx);
     a.ret();

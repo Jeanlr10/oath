@@ -111,6 +111,7 @@ pub enum MirInst {
     PrintNewline { fd: i64 },
     FsReadToString { dst: usize, path: usize },
     FsWrite { dst: usize, path: usize, content: usize },
+    FsWriteExe { dst: usize, path: usize, bytes: usize },
     EnvArgs { dst: usize },
     Exit { code: usize },
 }
@@ -315,6 +316,7 @@ impl<'a> FnLowerer<'a> {
                 Type::Result(Box::new(Type::String), Box::new(Type::String))
             }
             ExprKind::FsWrite { .. } => Type::Result(Box::new(Type::Unit), Box::new(Type::String)),
+            ExprKind::FsWriteExe { .. } => Type::Result(Box::new(Type::Unit), Box::new(Type::String)),
             ExprKind::EnvArgs => Type::Vec(Box::new(Type::String)),
             ExprKind::ProcessExit(_) => Type::Unit,
             ExprKind::Cast { ty, .. } => ty.clone(),
@@ -715,6 +717,16 @@ impl<'a> FnLowerer<'a> {
                     let r = self.lower_expr(rhs);
                     let d = self.new_local();
                     let is_str = matches!(lty.strip_ref(), Type::Str | Type::String);
+                    let is_enum = matches!(lty.strip_ref(), Type::Enum(_));
+                    let (l, r) = if is_enum && matches!(op, BinOp::Eq | BinOp::Ne) {
+                        let lt_tag = self.new_local();
+                        let rt_tag = self.new_local();
+                        self.emit(MirInst::TagOf { dst: lt_tag, ptr: l });
+                        self.emit(MirInst::TagOf { dst: rt_tag, ptr: r });
+                        (lt_tag, rt_tag)
+                    } else {
+                        (l, r)
+                    };
                     let uns = is_unsigned_type(&lty);
                     let mop = match op {
                         BinOp::Add => MirBinOp::Add,
@@ -1111,6 +1123,17 @@ impl<'a> FnLowerer<'a> {
                     dst: d,
                     path: p,
                     content: c,
+                });
+                d
+            }
+            ExprKind::FsWriteExe { path, bytes } => {
+                let p = self.lower_expr(path);
+                let b = self.lower_expr(bytes);
+                let d = self.new_local();
+                self.emit(MirInst::FsWriteExe {
+                    dst: d,
+                    path: p,
+                    bytes: b,
                 });
                 d
             }

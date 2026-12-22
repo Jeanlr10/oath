@@ -589,6 +589,35 @@ impl<'a> Interpreter<'a> {
                     Err(e) => Ok(Value::ResErr(Box::new(Value::Str(e.to_string())))),
                 }
             }
+            ExprKind::FsWriteExe { path, bytes } => {
+                let pv = self.eval_expr(path, env)?;
+                let bv = self.eval_expr(bytes, env)?;
+                let p = match pv {
+                    Value::Str(p) => p,
+                    _ => {
+                        return Err(EvalFlow::Err(
+                            "expected `str` path in `fs::write_exe`".to_string(),
+                        ));
+                    }
+                };
+                let elems = match bv {
+                    Value::Array(arr) => arr,
+                    _ => {
+                        return Err(EvalFlow::Err(
+                            "expected `Vec<u8>` bytes in `fs::write_exe`".to_string(),
+                        ));
+                    }
+                };
+                let mut packed = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let b = expect_int(&elem, "`fs::write_exe` byte")?;
+                    packed.push(b as u8);
+                }
+                match crate::elf64::write_executable(std::path::Path::new(&p), &packed) {
+                    Ok(()) => Ok(Value::ResOk(Box::new(Value::Unit))),
+                    Err(e) => Ok(Value::ResErr(Box::new(Value::Str(e.to_string())))),
+                }
+            }
             ExprKind::EnvArgs => {
                 let args: Vec<Value> = std::env::args().map(Value::Str).collect();
                 Ok(Value::Array(args))

@@ -363,6 +363,10 @@ pub enum ExprKind {
         path: Box<Expr>,
         content: Box<Expr>,
     },
+    FsWriteExe {
+        path: Box<Expr>,
+        bytes: Box<Expr>,
+    },
     EnvArgs,
     ProcessExit(Box<Expr>),
     Cast {

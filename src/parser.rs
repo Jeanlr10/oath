@@ -141,6 +141,10 @@ fn rewrite_expr(expr: &mut Expr, enums: &HashSet<String>) {
             rewrite_expr(path, enums);
             rewrite_expr(content, enums);
         }
+        ExprKind::FsWriteExe { path, bytes } => {
+            rewrite_expr(path, enums);
+            rewrite_expr(bytes, enums);
+        }
         ExprKind::Cast { expr: inner, ty } => {
             rewrite_expr(inner, enums);
             rewrite_type(ty, enums);
@@ -1443,12 +1447,25 @@ impl Parser {
                             },
                             span: tok.span.merge(end),
                         });
+                    } else if assoc == "write_exe" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let path = self.parse_expr()?;
+                        self.expect(&TokenKind::Comma, "`,`")?;
+                        let bytes = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::FsWriteExe {
+                                path: Box::new(path),
+                                bytes: Box::new(bytes),
+                            },
+                            span: tok.span.merge(end),
+                        });
                     } else {
                         return Err(Diagnostic::new(
                             DiagKind::ParseError,
                             asp,
                             format!(
-                                "unknown function `fs::{}` (expected `read_to_string` or `write`)",
+                                "unknown function `fs::{}` (expected `read_to_string`, `write`, or `write_exe`)",
                                 assoc
                             ),
                         ));

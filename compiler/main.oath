@@ -1,0 +1,242 @@
+// Oath 1.0 Self-Hosted Compiler Driver
+// Only module with OS effects (io::fs, io::stdout, io::stderr, env, exit).
+// Lexer, Parser, Checker, and x86-64/ELF64 Backend are all strictly I/O-free!
+
+mod lexer;
+mod parser;
+mod checker;
+mod backend_x86;
+
+struct LoadState {
+    visited: Vec<String>,
+    err_count: u64,
+    err_msg: String,
+}
+
+fn str_eq_in_vec(v: &Vec<String>, s: str) -> u64
+    ensures { result <= 1 }
+{
+    let n: usize = v.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        let it: String = v[i];
+        if it.as_str() == s { return 1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn dirname_of(path: str) -> String
+    does [alloc]
+    ensures { result.len() >= 1 }
+{
+    let n: usize = path.len();
+    let mut last_slash: usize = 99999999;
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        if path.byte_at(i) == 47 {
+            last_slash = i;
+        }
+        i = i + 1;
+    }
+    if last_slash == 99999999 {
+        return String::from(".");
+    }
+    if last_slash == 0 {
+        return String::from("/");
+    }
+    let mut out: String = String::new();
+    let mut j: usize = 0;
+    while j < last_slash && j < n
+        invariant { j <= n && out.len() <= 10000000 }
+        decreases { n - j }
+    {
+        if out.len() < 10000000 {
+            out.push_byte(path.byte_at(j));
+        }
+        j = j + 1;
+    }
+    if out.len() == 0 {
+        return String::from(".");
+    }
+    out
+}
+
+fn join_path(dir: str, rel: str) -> String
+    does [alloc]
+    ensures { result.len() <= 10000000 }
+{
+    let mut out: String = String::new();
+    let dn: usize = dir.len();
+    let mut i: usize = 0;
+    while i < dn
+        invariant { i <= dn && out.len() <= 5000000 }
+        decreases { dn - i }
+    {
+        if out.len() < 5000000 {
+            out.push_byte(dir.byte_at(i));
+        }
+        i = i + 1;
+    }
+    if out.len() > 0 && out.len() < 5000000 && dn > 0 {
+        let last: u8 = dir.byte_at(dn - 1);
+        if last != 47 {
+            out.push_byte(47);
+        }
+    }
+    let rn: usize = rel.len();
+    let mut j: usize = 0;
+    while j < rn
+        invariant { j <= rn && out.len() <= 10000000 }
+        decreases { rn - j }
+    {
+        if out.len() < 10000000 {
+            out.push_byte(rel.byte_at(j));
+        }
+        j = j + 1;
+    }
+    out
+}
+
+fn append_str(dst: &mut String, s: str)
+    does [alloc]
+    requires { dst.len() <= 10000000 }
+    ensures { dst.len() <= 10000000 }
+{
+    let sn: usize = s.len();
+    let mut i: usize = 0;
+    while i < sn
+        invariant { i <= sn && dst.len() <= 10000000 }
+        decreases { sn - i }
+    {
+        if dst.len() < 10000000 {
+            dst.push_byte(s.byte_at(i));
+        }
+        i = i + 1;
+    }
+}
+
+fn load_module(path: str, ls: &mut LoadState, prog: &mut AstProgram)
+    does [alloc, diverge, io::fs]
+    ensures { ls.err_count >= old(ls.err_count) && prog.pos >= 0 }
+{
+    let vis: Vec<String> = ls.visited;
+    if str_eq_in_vec(&vis, path) == 1 {
+        return;
+    }
+    let mut vis_mut: Vec<String> = ls.visited;
+    if vis_mut.len() < 10000 {
+        vis_mut.push(String::from(path));
+    }
+    let rres: Result<String, String> = fs::read_to_string(path);
+    if rres.is_err() {
+        if ls.err_count < 1000000 { ls.err_count = ls.err_count + 1; }
+        ls.err_msg = String::from("failed to read source file");
+        return;
+    }
+    let src: String = rres.unwrap();
+    let src_s: str = src.as_str();
+    if src_s.len() > 10000000 {
+        if ls.err_count < 1000000 { ls.err_count = ls.err_count + 1; }
+        ls.err_msg = String::from("source file exceeds 10MB limit");
+        return;
+    }
+    let mods_v: Vec<String> = prog.mods;
+    let old_mods: usize = mods_v.len();
+    let toks: Vec<Tok> = tokenize(src_s);
+    parse_tokens(&toks, prog);
+    if prog.err_count > 0 {
+        if ls.err_count < 1000000 { ls.err_count = ls.err_count + 1; }
+        ls.err_msg = prog.err_msg;
+        return;
+    }
+    let mods_after: Vec<String> = prog.mods;
+    let new_mods: usize = mods_after.len();
+    let base_dir: String = dirname_of(path);
+    let mut mi: usize = old_mods;
+    while mi < new_mods
+        invariant { mi <= new_mods }
+        decreases { new_mods - mi }
+    {
+        let mname: String = mods_after[mi];
+        let mut rel1: String = String::new();
+        append_str(&mut rel1, mname.as_str());
+        if rel1.len() <= 10000000 { append_str(&mut rel1, ".oath"); }
+        let cand1: String = join_path(base_dir.as_str(), rel1.as_str());
+        let chk1: Result<String, String> = fs::read_to_string(cand1.as_str());
+        if chk1.is_ok() {
+            load_module(cand1.as_str(), ls, prog);
+        } else {
+            let mut rel2: String = String::new();
+            append_str(&mut rel2, mname.as_str());
+            if rel2.len() <= 10000000 { append_str(&mut rel2, "/mod.oath"); }
+            let cand2: String = join_path(base_dir.as_str(), rel2.as_str());
+            load_module(cand2.as_str(), ls, prog);
+        }
+        mi = mi + 1;
+    }
+}
+
+fn main()
+    does [alloc, diverge, env, exit, io::fs, io::stderr, io::stdout]
+{
+    let args: Vec<String> = env::args();
+    if args.len() < 3 {
+        eprintln("Usage: oathc <verify|build-elf> <file.oath> [-o <out>]");
+        process::exit(1);
+    }
+    let cmd_s: String = args[1];
+    let file_s: String = args[2];
+    let cmd: str = cmd_s.as_str();
+    let mut out_path: String = String::from("a.out");
+    if args.len() >= 5 {
+        let flag_s: String = args[3];
+        if flag_s.as_str() == "-o" {
+            out_path = args[4];
+        }
+    }
+
+    let mut ls: LoadState = LoadState { visited: Vec::new(), err_count: 0, err_msg: String::new() };
+    let mut prog: AstProgram = new_ast_program();
+    load_module(file_s.as_str(), &mut ls, &mut prog);
+    if ls.err_count > 0 || prog.err_count > 0 {
+        eprintln("Parse/Load error:");
+        if ls.err_count > 0 {
+            eprintln(ls.err_msg.as_str());
+        } else {
+            eprintln(prog.err_msg.as_str());
+        }
+        process::exit(1);
+    }
+
+    let cr: CheckRes = check_ast(&prog);
+    if !cr.ok {
+        eprintln("Verification FAILED:");
+        eprintln(cr.msg.as_str());
+        process::exit(1);
+    }
+
+    if cmd == "verify" {
+        println("VERIFIED");
+        process::exit(0);
+    }
+    if cmd == "build-elf" {
+        let elf: Vec<u8> = compile_ast_to_elf64(&prog);
+        let wres: Result<(), String> = fs::write_exe(out_path.as_str(), &elf);
+        if wres.is_err() {
+            eprintln("Failed to write ELF64 binary:");
+            eprintln(wres.unwrap_err());
+            process::exit(1);
+        }
+        println("Wrote ELF64");
+        process::exit(0);
+    }
+    eprintln("Unknown command (expected `verify` or `build-elf`)");
+    process::exit(1);
+}

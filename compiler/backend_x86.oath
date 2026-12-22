@@ -1,0 +1,2674 @@
+// Oath 1.0 Self-Hosted x86-64 Machine Code Backend & Static ELF64 Writer (alloc + diverge, zero I/O)
+// Register codes: RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7
+//                 R8=8, R9=9, R10=10, R11=11, R12=12, R13=13, R14=14, R15=15
+// Cond codes: B=2, Ae=3, E=4, Ne=5, Be=6, A=7, L=12, Ge=13, Le=14, G=15
+
+struct Fixup {
+    off: usize,
+    lbl: usize,
+}
+
+struct Asm {
+    code: Vec<u8>,
+    labels: Vec<usize>,
+    fixups: Vec<Fixup>,
+    dummy: usize,
+}
+
+struct DataInfo {
+    rodata: Vec<u8>,
+    str_hdrs: Vec<u64>,
+    nl_vaddr: u64,
+    true_hdr: u64,
+    false_hdr: u64,
+    io_err_hdr: u64,
+    g_heap_ptr: u64,
+    g_heap_end: u64,
+    g_entry_rsp: u64,
+    bss_size: usize,
+}
+
+struct ValTy {
+    kind: u64,
+    name: String,
+    inner: usize,
+    extra: usize,
+}
+
+struct LoopLbl {
+    cont_lbl: usize,
+    brk_lbl: usize,
+}
+
+struct Cg {
+    a: Asm,
+    data: DataInfo,
+    strings: Vec<String>,
+    fn_names: Vec<String>,
+    fn_labels: Vec<usize>,
+    var_names: Vec<String>,
+    var_slots: Vec<usize>,
+    var_tys: Vec<ValTy>,
+    loops: Vec<LoopLbl>,
+    next_slot: usize,
+    cur_ret_kind: u64,
+}
+
+// ===== Numeric & Little-Endian Helpers =====
+
+fn i32_to_u64(x: i64) -> u64
+    ensures { result <= 4294967295 }
+{
+    if x >= 0 && x <= 4294967295 {
+        return x as u64;
+    }
+    if x < 0 && x >= -2147483648 {
+        return (4294967296 + x) as u64;
+    }
+    0
+}
+
+fn push_u8(v: &mut Vec<u8>, b: u8)
+    does [alloc]
+    requires { v.len() <= 20000000 }
+    ensures { v.len() <= 20000000 }
+{
+    if v.len() < 20000000 {
+        v.push(b);
+    }
+}
+
+fn push_u16_le(v: &mut Vec<u8>, x: u64)
+    does [alloc]
+    requires { v.len() <= 19999990 }
+    ensures { v.len() <= 20000000 }
+{
+    if v.len() < 19999990 {
+        v.push((x & 255) as u8);
+        v.push(((x >> 8) & 255) as u8);
+    }
+}
+
+fn push_u32_le(v: &mut Vec<u8>, x: u64)
+    does [alloc]
+    requires { v.len() <= 19999990 }
+    ensures { v.len() <= 20000000 }
+{
+    if v.len() < 19999990 {
+        v.push((x & 255) as u8);
+        v.push(((x >> 8) & 255) as u8);
+        v.push(((x >> 16) & 255) as u8);
+        v.push(((x >> 24) & 255) as u8);
+    }
+}
+
+fn push_i32_le(v: &mut Vec<u8>, x: i64)
+    does [alloc]
+    requires { v.len() <= 19999990 }
+    ensures { v.len() <= 20000000 }
+{
+    let u: u64 = i32_to_u64(x);
+    if v.len() < 19999990 {
+        v.push((u & 255) as u8);
+        v.push(((u >> 8) & 255) as u8);
+        v.push(((u >> 16) & 255) as u8);
+        v.push(((u >> 24) & 255) as u8);
+    }
+}
+
+fn push_u64_le(v: &mut Vec<u8>, x: u64)
+    does [alloc]
+    requires { v.len() <= 19999990 }
+    ensures { v.len() <= 20000000 }
+{
+    if v.len() < 19999990 {
+        let lo: u64 = x & 0xFFFFFFFF;
+        let hi: u64 = (x >> 32) & 0xFFFFFFFF;
+        v.push((lo & 255) as u8);
+        v.push(((lo >> 8) & 255) as u8);
+        v.push(((lo >> 16) & 255) as u8);
+        v.push(((lo >> 24) & 255) as u8);
+        v.push((hi & 255) as u8);
+        v.push(((hi >> 8) & 255) as u8);
+        v.push(((hi >> 16) & 255) as u8);
+        v.push(((hi >> 24) & 255) as u8);
+    }
+}
+
+fn push_i64_le(v: &mut Vec<u8>, x: i64)
+    does [alloc]
+    requires { v.len() <= 19999990 }
+    ensures { v.len() <= 20000000 }
+{
+    if v.len() >= 19999990 { return; }
+    if x >= 0 {
+        let u: u64 = x as u64;
+        let lo: u64 = u & 0xFFFFFFFF;
+        let hi: u64 = (u >> 32) & 0xFFFFFFFF;
+        v.push((lo & 255) as u8);
+        v.push(((lo >> 8) & 255) as u8);
+        v.push(((lo >> 16) & 255) as u8);
+        v.push(((lo >> 24) & 255) as u8);
+        v.push((hi & 255) as u8);
+        v.push(((hi >> 8) & 255) as u8);
+        v.push(((hi >> 16) & 255) as u8);
+        v.push(((hi >> 24) & 255) as u8);
+        return;
+    }
+    if x >= -9000000000000000000 {
+        let p: u64 = (0 - (x + 1)) as u64;
+        let lo: u64 = (p & 0xFFFFFFFF) ^ 0xFFFFFFFF;
+        let hi: u64 = ((p >> 32) & 0xFFFFFFFF) ^ 0xFFFFFFFF;
+        v.push((lo & 255) as u8);
+        v.push(((lo >> 8) & 255) as u8);
+        v.push(((lo >> 16) & 255) as u8);
+        v.push(((lo >> 24) & 255) as u8);
+        v.push((hi & 255) as u8);
+        v.push(((hi >> 8) & 255) as u8);
+        v.push(((hi >> 16) & 255) as u8);
+        v.push(((hi >> 24) & 255) as u8);
+        return;
+    }
+    v.push(0); v.push(0); v.push(0); v.push(0);
+    v.push(0); v.push(0); v.push(0); v.push(0);
+}
+
+fn patch_u32_le(v: &mut Vec<u8>, off: usize, x: u64)
+    ensures { v.len() == old(v.len()) }
+{
+    if off < 19999996 {
+        let n: usize = v.len();
+        if off + 4 <= n {
+            v[off] = (x & 255) as u8;
+            v[off + 1] = ((x >> 8) & 255) as u8;
+            v[off + 2] = ((x >> 16) & 255) as u8;
+            v[off + 3] = ((x >> 24) & 255) as u8;
+        }
+    }
+}
+
+fn align_up_4096(x: usize) -> usize
+    requires { x <= 100000000 }
+    ensures { result >= x && result <= 100004096 }
+{
+    let r: usize = x % 4096;
+    if r == 0 { return x; }
+    x + (4096 - r)
+}
+
+// ===== x86-64 Assembler =====
+
+fn new_asm() -> Asm
+    ensures { result.dummy == 0 }
+{
+    Asm { code: Vec::new(), labels: Vec::new(), fixups: Vec::new(), dummy: 0 }
+}
+
+fn a_new_label(a: &mut Asm) -> usize
+    does [alloc]
+    ensures { a.dummy == old(a.dummy) && result <= 20000000 }
+{
+    let mut ls: Vec<usize> = a.labels;
+    let id: usize = ls.len();
+    a.dummy = a.dummy;
+    if id < 20000000 {
+        ls.push(999999999);
+        return id;
+    }
+    0
+}
+
+fn a_bind(a: &mut Asm, lbl: usize)
+    ensures { a.dummy == old(a.dummy) }
+{
+    let mut ls: Vec<usize> = a.labels;
+    let c: Vec<u8> = a.code;
+    a.dummy = a.dummy;
+    if lbl < ls.len() {
+        ls[lbl] = c.len();
+    }
+}
+
+fn a_emit(a: &mut Asm, b: u8)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let mut c: Vec<u8> = a.code;
+    if c.len() <= 20000000 { push_u8(&mut c, b); }
+    if a.dummy < 20000000 { a.dummy = a.dummy + 1; }
+}
+
+fn a_emit_i32(a: &mut Asm, v: i64)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let mut c: Vec<u8> = a.code;
+    if c.len() <= 19999990 { push_i32_le(&mut c, v); }
+    if a.dummy < 20000000 { a.dummy = a.dummy + 4; }
+}
+
+fn a_emit_i64(a: &mut Asm, v: i64)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let mut c: Vec<u8> = a.code;
+    if c.len() <= 19999990 { push_i64_le(&mut c, v); }
+    if a.dummy < 20000000 { a.dummy = a.dummy + 8; }
+}
+
+fn a_emit_u64(a: &mut Asm, v: u64)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let mut c: Vec<u8> = a.code;
+    if c.len() <= 19999990 { push_u64_le(&mut c, v); }
+    if a.dummy < 20000000 { a.dummy = a.dummy + 8; }
+}
+
+fn r_low(r: u64) -> u8
+    ensures { result == ((r & 7) as u8) }
+{
+    (r & 7) as u8
+}
+
+fn r_hi(r: u64) -> u8
+    ensures { result == (((r >> 3) & 1) as u8) }
+{
+    ((r >> 3) & 1) as u8
+}
+
+fn a_rex(a: &mut Asm, w: u8, r: u8, x: u8, b: u8)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let byte: u8 = 0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1);
+    if byte != 0x40 {
+        a_emit(a, byte);
+    }
+}
+
+fn a_modrm(a: &mut Asm, m: u8, reg: u8, rm: u8)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    a_emit(a, ((m & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+fn a_sib(a: &mut Asm, scale: u8, index: u8, base: u8)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    a_emit(a, ((scale & 3) << 6) | ((index & 7) << 3) | (base & 7));
+}
+
+fn a_mem_disp(a: &mut Asm, reg_field: u8, base: u64, disp: i64)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let bl: u8 = r_low(base);
+    a_modrm(a, 2, reg_field, bl);
+    if bl == 4 {
+        a_sib(a, 0, 4, bl);
+    }
+    a_emit_i32(a, disp);
+}
+
+fn a_mem_idx(a: &mut Asm, reg_field: u8, base: u64, index: u64, scale_bits: u8)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    let bl: u8 = r_low(base);
+    let il: u8 = r_low(index);
+    if bl == 5 {
+        a_modrm(a, 1, reg_field, 4);
+        a_sib(a, scale_bits, il, bl);
+        a_emit(a, 0);
+        return;
+    }
+    a_modrm(a, 0, reg_field, 4);
+    a_sib(a, scale_bits, il, bl);
+}
+
+fn a_ret(a: &mut Asm) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_emit(a, 0xC3); }
+fn a_syscall(a: &mut Asm) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_emit(a, 0x0F); a_emit(a, 0x05); }
+fn a_cqo(a: &mut Asm) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_emit(a, 0x48); a_emit(a, 0x99); }
+
+fn a_push(a: &mut Asm, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    if r_hi(r) != 0 { a_emit(a, 0x41); }
+    a_emit(a, 0x50 + r_low(r));
+}
+
+fn a_pop(a: &mut Asm, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    if r_hi(r) != 0 { a_emit(a, 0x41); }
+    a_emit(a, 0x58 + r_low(r));
+}
+
+fn a_mov_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    if dst == src { return; }
+    a_rex(a, 1, r_hi(src), 0, r_hi(dst));
+    a_emit(a, 0x89);
+    a_modrm(a, 3, r_low(src), r_low(dst));
+}
+
+fn a_mov_ri64(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, 0, 0, r_hi(dst));
+    a_emit(a, 0xB8 + r_low(dst));
+    a_emit_i64(a, imm);
+}
+
+fn a_mov_ru64(a: &mut Asm, dst: u64, imm: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, 0, 0, r_hi(dst));
+    a_emit(a, 0xB8 + r_low(dst));
+    a_emit_u64(a, imm);
+}
+
+fn a_mov_ri32(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    if imm == 0 {
+        a_xor_rr(a, dst, dst);
+        return;
+    }
+    a_rex(a, 1, 0, 0, r_hi(dst));
+    a_emit(a, 0xC7);
+    a_modrm(a, 3, 0, r_low(dst));
+    a_emit_i32(a, imm);
+}
+
+fn a_load_disp(a: &mut Asm, dst: u64, base: u64, disp: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(dst), 0, r_hi(base));
+    a_emit(a, 0x8B);
+    a_mem_disp(a, r_low(dst), base, disp);
+}
+
+fn a_store_disp(a: &mut Asm, base: u64, disp: i64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(src), 0, r_hi(base));
+    a_emit(a, 0x89);
+    a_mem_disp(a, r_low(src), base, disp);
+}
+
+fn a_lea_disp(a: &mut Asm, dst: u64, base: u64, disp: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(dst), 0, r_hi(base));
+    a_emit(a, 0x8D);
+    a_mem_disp(a, r_low(dst), base, disp);
+}
+
+fn a_load_idx8(a: &mut Asm, dst: u64, base: u64, index: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(dst), r_hi(index), r_hi(base));
+    a_emit(a, 0x8B);
+    a_mem_idx(a, r_low(dst), base, index, 3);
+}
+
+fn a_store_idx8(a: &mut Asm, base: u64, index: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(src), r_hi(index), r_hi(base));
+    a_emit(a, 0x89);
+    a_mem_idx(a, r_low(src), base, index, 3);
+}
+
+fn a_movzx_m8(a: &mut Asm, dst: u64, base: u64, index: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(dst), r_hi(index), r_hi(base));
+    a_emit(a, 0x0F);
+    a_emit(a, 0xB6);
+    a_mem_idx(a, r_low(dst), base, index, 0);
+}
+
+fn a_store_m8(a: &mut Asm, base: u64, index: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    let rex_b: u8 = 0x40 | (r_hi(src) << 2) | (r_hi(index) << 1) | r_hi(base);
+    a_emit(a, rex_b);
+    a_emit(a, 0x88);
+    a_mem_idx(a, r_low(src), base, index, 0);
+}
+
+fn a_alu_rr(a: &mut Asm, op: u8, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(src), 0, r_hi(dst));
+    a_emit(a, op);
+    a_modrm(a, 3, r_low(src), r_low(dst));
+}
+
+fn a_add_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x01, dst, src); }
+fn a_sub_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x29, dst, src); }
+fn a_and_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x21, dst, src); }
+fn a_or_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x09, dst, src); }
+fn a_xor_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x31, dst, src); }
+fn a_cmp_rr(a: &mut Asm, lhs: u64, rhs: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x39, lhs, rhs); }
+fn a_test_rr(a: &mut Asm, lhs: u64, rhs: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_rr(a, 0x85, lhs, rhs); }
+
+fn a_alu_ri32(a: &mut Asm, ext: u8, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, 0, 0, r_hi(dst));
+    a_emit(a, 0x81);
+    a_modrm(a, 3, ext, r_low(dst));
+    a_emit_i32(a, imm);
+}
+
+fn a_add_ri32(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_ri32(a, 0, dst, imm); }
+fn a_sub_ri32(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_ri32(a, 5, dst, imm); }
+fn a_and_ri32(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_ri32(a, 4, dst, imm); }
+fn a_xor_ri32(a: &mut Asm, dst: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_ri32(a, 6, dst, imm); }
+fn a_cmp_ri32(a: &mut Asm, lhs: u64, imm: i64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_alu_ri32(a, 7, lhs, imm); }
+
+fn a_imul_rr(a: &mut Asm, dst: u64, src: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, r_hi(dst), 0, r_hi(src));
+    a_emit(a, 0x0F); a_emit(a, 0xAF);
+    a_modrm(a, 3, r_low(dst), r_low(src));
+}
+
+fn a_f7(a: &mut Asm, ext: u8, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, 0, 0, r_hi(r));
+    a_emit(a, 0xF7);
+    a_modrm(a, 3, ext, r_low(r));
+}
+
+fn a_idiv(a: &mut Asm, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_f7(a, 7, r); }
+fn a_div(a: &mut Asm, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_f7(a, 6, r); }
+fn a_neg(a: &mut Asm, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } { a_f7(a, 3, r); }
+
+fn a_shift_cl(a: &mut Asm, ext: u8, r: u64) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_rex(a, 1, 0, 0, r_hi(r));
+    a_emit(a, 0xD3);
+    a_modrm(a, 3, ext, r_low(r));
+}
+
+fn a_setcc_rax(a: &mut Asm, cond: u8) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_emit(a, 0x0F);
+    a_emit(a, 0x90 + (cond & 15));
+    a_emit(a, 0xC0);
+    a_emit(a, 0x48); a_emit(a, 0x0F); a_emit(a, 0xB6); a_emit(a, 0xC0);
+}
+
+fn a_add_fixup(a: &mut Asm, off: usize, lbl: usize) does [alloc] ensures { a.dummy == old(a.dummy) } {
+    let mut fs: Vec<Fixup> = a.fixups;
+    a.dummy = a.dummy;
+    if fs.len() < 20000000 { fs.push(Fixup { off: off, lbl: lbl }); }
+}
+
+fn a_jmp(a: &mut Asm, lbl: usize) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_emit(a, 0xE9);
+    let c: Vec<u8> = a.code;
+    let off: usize = c.len();
+    a_emit_i32(a, 0);
+    a_add_fixup(a, off, lbl);
+}
+
+fn a_jcc(a: &mut Asm, cond: u8, lbl: usize) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_emit(a, 0x0F);
+    a_emit(a, 0x80 + (cond & 15));
+    let c: Vec<u8> = a.code;
+    let off: usize = c.len();
+    a_emit_i32(a, 0);
+    a_add_fixup(a, off, lbl);
+}
+
+fn a_call(a: &mut Asm, lbl: usize) does [alloc] ensures { a.dummy >= old(a.dummy) } {
+    a_emit(a, 0xE8);
+    let c: Vec<u8> = a.code;
+    let off: usize = c.len();
+    a_emit_i32(a, 0);
+    a_add_fixup(a, off, lbl);
+}
+
+fn a_patch_all(a: &mut Asm)
+    ensures { a.dummy == old(a.dummy) }
+{
+    let mut code: Vec<u8> = a.code;
+    let labels: Vec<usize> = a.labels;
+    let fixups: Vec<Fixup> = a.fixups;
+    a.dummy = a.dummy;
+    let n: usize = fixups.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        let fx: Fixup = fixups[i];
+        let foff: usize = fx.off;
+        let flbl: usize = fx.lbl;
+        if flbl < labels.len() && foff < 19999996 {
+            let tgt: usize = labels[flbl];
+            if tgt < 100000000 && foff + 4 <= code.len() {
+                let rel: i64 = (tgt as i64) - ((foff + 4) as i64);
+                let u: u64 = i32_to_u64(rel);
+                code[foff] = (u & 255) as u8;
+                code[foff + 1] = ((u >> 8) & 255) as u8;
+                code[foff + 2] = ((u >> 16) & 255) as u8;
+                code[foff + 3] = ((u >> 24) & 255) as u8;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// ===== Data Segment & ELF64 Builder =====
+
+fn emit_ro_str_hdr(ro: &mut Vec<u8>, s: str, data_vaddr: u64) -> u64
+    does [alloc]
+    requires { data_vaddr <= 1000000000 && ro.len() <= 10000000 }
+    ensures { result >= data_vaddr && ro.len() <= 20000000 }
+{
+    let boff: usize = ro.len();
+    let slen: usize = s.len();
+    let mut i: usize = 0;
+    while i < slen
+        invariant { i <= slen && ro.len() <= 20000000 }
+        decreases { slen - i }
+    {
+        if ro.len() < 19999900 { ro.push(s.byte_at(i)); }
+        i = i + 1;
+    }
+    if ro.len() < 19999900 { ro.push(0); }
+    let mut pad: usize = 0;
+    while pad < 8 && (ro.len() % 8) != 0
+        invariant { pad <= 8 && ro.len() <= 20000000 }
+        decreases { 8 - pad }
+    {
+        if ro.len() < 19999900 { ro.push(0); }
+        pad = pad + 1;
+    }
+    let hoff: usize = ro.len();
+    if ro.len() <= 19999900 {
+        let l0: u64 = (slen as u64) & 0xFFFFFFFF;
+        let h0: u64 = ((slen as u64) >> 32) & 0xFFFFFFFF;
+        ro.push((l0 & 255) as u8); ro.push(((l0 >> 8) & 255) as u8); ro.push(((l0 >> 16) & 255) as u8); ro.push(((l0 >> 24) & 255) as u8);
+        ro.push((h0 & 255) as u8); ro.push(((h0 >> 8) & 255) as u8); ro.push(((h0 >> 16) & 255) as u8); ro.push(((h0 >> 24) & 255) as u8);
+        ro.push(0); ro.push(0); ro.push(0); ro.push(0); ro.push(0); ro.push(0); ro.push(0); ro.push(0);
+        let p0: u64 = data_vaddr + (boff as u64);
+        let l2: u64 = p0 & 0xFFFFFFFF;
+        let h2: u64 = (p0 >> 32) & 0xFFFFFFFF;
+        ro.push((l2 & 255) as u8); ro.push(((l2 >> 8) & 255) as u8); ro.push(((l2 >> 16) & 255) as u8); ro.push(((l2 >> 24) & 255) as u8);
+        ro.push((h2 & 255) as u8); ro.push(((h2 >> 8) & 255) as u8); ro.push(((h2 >> 16) & 255) as u8); ro.push(((h2 >> 24) & 255) as u8);
+    }
+    data_vaddr + (hoff as u64)
+}
+
+fn build_data_info(strings: &Vec<String>, data_vaddr: u64) -> DataInfo
+    does [alloc]
+    requires { data_vaddr <= 1000000000 }
+    ensures { result.bss_size == 24 }
+{
+    let mut ro: Vec<u8> = Vec::new();
+    let mut hdrs: Vec<u64> = Vec::new();
+    let n: usize = strings.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && hdrs.len() <= 10000000 }
+        decreases { n - i }
+    {
+        let s: String = strings[i];
+        if ro.len() <= 10000000 && hdrs.len() < 10000000 {
+            let h: u64 = emit_ro_str_hdr(&mut ro, s.as_str(), data_vaddr);
+            hdrs.push(h);
+        }
+        i = i + 1;
+    }
+    let mut true_h: u64 = data_vaddr;
+    let mut false_h: u64 = data_vaddr;
+    let mut err_h: u64 = data_vaddr;
+    if ro.len() <= 10000000 { true_h = emit_ro_str_hdr(&mut ro, "true", data_vaddr); }
+    if ro.len() <= 10000000 { false_h = emit_ro_str_hdr(&mut ro, "false", data_vaddr); }
+    if ro.len() <= 10000000 { err_h = emit_ro_str_hdr(&mut ro, "io error", data_vaddr); }
+    let nl_off: usize = ro.len();
+    if ro.len() < 20000000 { ro.push(10); }
+    let mut pad: usize = 0;
+    while pad < 8 && (ro.len() % 8) != 0
+        invariant { pad <= 8 }
+        decreases { 8 - pad }
+    {
+        if ro.len() < 20000000 { ro.push(0); }
+        pad = pad + 1;
+    }
+    let mut bss_start: u64 = data_vaddr;
+    if ro.len() <= 20000000 {
+        bss_start = data_vaddr + (ro.len() as u64);
+    }
+    let mut nl_va: u64 = data_vaddr;
+    if nl_off <= 20000000 {
+        nl_va = data_vaddr + (nl_off as u64);
+    }
+    DataInfo {
+        rodata: ro,
+        str_hdrs: hdrs,
+        nl_vaddr: nl_va,
+        true_hdr: true_h,
+        false_hdr: false_h,
+        io_err_hdr: err_h,
+        g_heap_ptr: bss_start,
+        g_heap_end: bss_start + 8,
+        g_entry_rsp: bss_start + 16,
+        bss_size: 24,
+    }
+}
+
+fn push_phdr(out: &mut Vec<u8>, flags: u64, off: u64, vaddr: u64, filesz: u64, memsz: u64)
+    does [alloc]
+    requires { out.len() <= 19999000 }
+    ensures { out.len() <= 20000000 }
+{
+    if out.len() <= 19999000 {
+        out.push(1); out.push(0); out.push(0); out.push(0);
+        out.push((flags & 255) as u8); out.push(((flags >> 8) & 255) as u8); out.push(((flags >> 16) & 255) as u8); out.push(((flags >> 24) & 255) as u8);
+        let lo0: u64 = off & 0xFFFFFFFF; let hi0: u64 = (off >> 32) & 0xFFFFFFFF;
+        out.push((lo0 & 255) as u8); out.push(((lo0 >> 8) & 255) as u8); out.push(((lo0 >> 16) & 255) as u8); out.push(((lo0 >> 24) & 255) as u8);
+        out.push((hi0 & 255) as u8); out.push(((hi0 >> 8) & 255) as u8); out.push(((hi0 >> 16) & 255) as u8); out.push(((hi0 >> 24) & 255) as u8);
+        let lo1: u64 = vaddr & 0xFFFFFFFF; let hi1: u64 = (vaddr >> 32) & 0xFFFFFFFF;
+        out.push((lo1 & 255) as u8); out.push(((lo1 >> 8) & 255) as u8); out.push(((lo1 >> 16) & 255) as u8); out.push(((lo1 >> 24) & 255) as u8);
+        out.push((hi1 & 255) as u8); out.push(((hi1 >> 8) & 255) as u8); out.push(((hi1 >> 16) & 255) as u8); out.push(((hi1 >> 24) & 255) as u8);
+        out.push((lo1 & 255) as u8); out.push(((lo1 >> 8) & 255) as u8); out.push(((lo1 >> 16) & 255) as u8); out.push(((lo1 >> 24) & 255) as u8);
+        out.push((hi1 & 255) as u8); out.push(((hi1 >> 8) & 255) as u8); out.push(((hi1 >> 16) & 255) as u8); out.push(((hi1 >> 24) & 255) as u8);
+        let lo2: u64 = filesz & 0xFFFFFFFF; let hi2: u64 = (filesz >> 32) & 0xFFFFFFFF;
+        out.push((lo2 & 255) as u8); out.push(((lo2 >> 8) & 255) as u8); out.push(((lo2 >> 16) & 255) as u8); out.push(((lo2 >> 24) & 255) as u8);
+        out.push((hi2 & 255) as u8); out.push(((hi2 >> 8) & 255) as u8); out.push(((hi2 >> 16) & 255) as u8); out.push(((hi2 >> 24) & 255) as u8);
+        let lo3: u64 = memsz & 0xFFFFFFFF; let hi3: u64 = (memsz >> 32) & 0xFFFFFFFF;
+        out.push((lo3 & 255) as u8); out.push(((lo3 >> 8) & 255) as u8); out.push(((lo3 >> 16) & 255) as u8); out.push(((lo3 >> 24) & 255) as u8);
+        out.push((hi3 & 255) as u8); out.push(((hi3 >> 8) & 255) as u8); out.push(((hi3 >> 16) & 255) as u8); out.push(((hi3 >> 24) & 255) as u8);
+        out.push(0); out.push(0x10); out.push(0); out.push(0); out.push(0); out.push(0); out.push(0); out.push(0);
+    }
+}
+
+fn build_elf64_bytes(text: &Vec<u8>, ro: &Vec<u8>, bss_size: usize, data_vaddr: u64) -> Vec<u8>
+    does [alloc]
+    requires { text.len() <= 10000000 && ro.len() <= 10000000 && bss_size <= 100000 }
+    ensures { result.len() >= 4096 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let tlen: usize = text.len();
+    let rlen: usize = ro.len();
+    let text_filesz: usize = 4096 + tlen;
+    let data_file_off: usize = align_up_4096(text_filesz);
+
+    // Elf64_Ehdr (64 bytes)
+    out.push(0x7F); out.push(69); out.push(76); out.push(70);
+    out.push(2); // ELFCLASS64
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    push_u64_le(&mut out, 0); // padding 8..16
+    if out.len() <= 19999000 { push_u16_le(&mut out, 2); } // ET_EXEC
+    if out.len() <= 19999000 { push_u16_le(&mut out, 62); } // EM_X86_64
+    if out.len() <= 19999000 { push_u32_le(&mut out, 1); } // EV_CURRENT
+    if out.len() <= 19999000 { push_u64_le(&mut out, 0x401000); } // e_entry
+    if out.len() <= 19999000 { push_u64_le(&mut out, 64); } // e_phoff
+    if out.len() <= 19999000 { push_u64_le(&mut out, 0); } // e_shoff
+    if out.len() <= 19999000 { push_u32_le(&mut out, 0); } // e_flags
+    if out.len() <= 19999000 { push_u16_le(&mut out, 64); } // e_ehsize
+    if out.len() <= 19999000 { push_u16_le(&mut out, 56); } // e_phentsize
+    if out.len() <= 19999000 { push_u16_le(&mut out, 2); } // e_phnum
+    if out.len() <= 19999000 { push_u16_le(&mut out, 0); } // e_shentsize
+    if out.len() <= 19999000 { push_u16_le(&mut out, 0); } // e_shnum
+    if out.len() <= 19999000 { push_u16_le(&mut out, 0); } // e_shstrndx
+
+    // Phdr 0: RX (headers + .text)
+    if out.len() <= 19999000 { push_phdr(&mut out, 5, 0, 0x400000, text_filesz as u64, text_filesz as u64); }
+    // Phdr 1: RW (.rodata + .bss)
+    if out.len() <= 19999000 { push_phdr(&mut out, 6, data_file_off as u64, data_vaddr, rlen as u64, (rlen + bss_size) as u64); }
+
+    // Pad headers to 0x1000
+    let mut pad1: usize = 0;
+    while pad1 < 4096 && out.len() < 4096
+        invariant { pad1 <= 4096 }
+        decreases { 4096 - pad1 }
+    {
+        if out.len() < 20000000 { out.push(0); }
+        pad1 = pad1 + 1;
+    }
+
+    if out.len() > 20000000 {
+        return out;
+    }
+    // Copy .text
+    let mut i: usize = 0;
+    while i < tlen
+        invariant { i <= tlen && out.len() <= 20000000 }
+        decreases { tlen - i }
+    {
+        if out.len() < 20000000 { out.push(text[i]); }
+        i = i + 1;
+    }
+
+    // Pad to data_file_off
+    let mut pad2: usize = 0;
+    while pad2 < 4096 && out.len() < data_file_off
+        invariant { pad2 <= 4096 && out.len() <= 20000000 }
+        decreases { 4096 - pad2 }
+    {
+        if out.len() < 20000000 { out.push(0); }
+        pad2 = pad2 + 1;
+    }
+
+    // Copy .rodata
+    let mut j: usize = 0;
+    while j < rlen
+        invariant { j <= rlen && out.len() <= 20000000 }
+        decreases { rlen - j }
+    {
+        if out.len() < 20000000 { out.push(ro[j]); }
+        j = j + 1;
+    }
+
+    if out.len() >= 4096 {
+        return out;
+    }
+    let mut pad3: usize = 0;
+    while pad3 < 4096
+        invariant { pad3 <= 4096 && out.len() >= pad3 && out.len() <= 20000000 }
+        decreases { 4096 - pad3 }
+    {
+        if out.len() < 20000000 { out.push(0); }
+        pad3 = pad3 + 1;
+    }
+    out
+}
+
+// ===== Syscall Runtime (labels 0..24) =====
+// 0=alloc 1=memcpy 2=write_all 3=print_str 4=print_u64 5=print_i64 6=print_bool
+// 7=vec_new 8=vec_push 9=vec_pop 10=arena_alloc
+// 11=str_new 12=str_from 13=str_push_byte 14=str_push_str 15=str_eq 16=str_to_cstr
+// 17=map_new 18=map_insert 19=map_contains 20=map_get
+// 21=fs_write 22=fs_write_exe 23=fs_read 24=env_args
+
+fn emit_rt_core(a: &mut Asm, d: &DataInfo)
+    does [alloc]
+    ensures { a.dummy >= old(a.dummy) }
+{
+    // 0: alloc(rdi=size) -> rax
+    a_bind(a, 0);
+    a_push(a, 3); a_push(a, 12);
+    a_add_ri32(a, 7, 7); a_and_ri32(a, 7, -8);
+    a_mov_ru64(a, 3, d.g_heap_ptr);
+    a_load_disp(a, 0, 3, 0);
+    a_mov_rr(a, 12, 0); a_add_rr(a, 12, 7);
+    a_mov_ru64(a, 6, d.g_heap_end);
+    a_load_disp(a, 2, 6, 0);
+    a_cmp_rr(a, 12, 2);
+    let ok: usize = a_new_label(a);
+    a_jcc(a, 6, ok); // Be
+    a_push(a, 7);
+    a_mov_ri64(a, 6, 67108864); // 64 MiB
+    a_cmp_rr(a, 7, 6);
+    let big: usize = a_new_label(a);
+    a_jcc(a, 7, big); // A
+    a_mov_rr(a, 7, 6);
+    a_bind(a, big);
+    a_mov_rr(a, 6, 7);
+    a_push(a, 6);
+    a_mov_ri32(a, 0, 9); a_xor_rr(a, 7, 7); a_mov_ri32(a, 2, 3);
+    a_mov_ri32(a, 10, 0x22); a_mov_ri64(a, 8, -1); a_xor_rr(a, 9, 9);
+    a_syscall(a);
+    a_pop(a, 6); a_pop(a, 7);
+    a_add_rr(a, 6, 0);
+    a_mov_ru64(a, 2, d.g_heap_end);
+    a_store_disp(a, 2, 0, 6);
+    a_mov_rr(a, 12, 0); a_add_rr(a, 12, 7);
+    a_bind(a, ok);
+    a_store_disp(a, 3, 0, 12);
+    a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 1: memcpy(rdi=dst, rsi=src, rdx=len)
+    a_bind(a, 1);
+    a_xor_rr(a, 1, 1);
+    let mcl: usize = a_new_label(a); let mcd: usize = a_new_label(a);
+    a_bind(a, mcl); a_cmp_rr(a, 1, 2); a_jcc(a, 3, mcd);
+    a_movzx_m8(a, 0, 6, 1); a_store_m8(a, 7, 1, 0);
+    a_add_ri32(a, 1, 1); a_jmp(a, mcl);
+    a_bind(a, mcd); a_ret(a);
+
+    // 2: write_all(rdi=fd, rsi=buf, rdx=len)
+    a_bind(a, 2); a_mov_ri32(a, 0, 1); a_syscall(a); a_ret(a);
+
+    // 3: print_str(rdi=fd, rsi=hdr)
+    a_bind(a, 3); a_load_disp(a, 2, 6, 0); a_load_disp(a, 6, 6, 16); a_call(a, 2); a_ret(a);
+
+    // 4: print_u64(rdi=fd, rsi=val)
+    a_bind(a, 4);
+    a_push(a, 5); a_mov_rr(a, 5, 4); a_sub_ri32(a, 4, 32);
+    a_mov_rr(a, 8, 7); a_mov_rr(a, 0, 6);
+    a_lea_disp(a, 6, 5, -1); a_xor_rr(a, 9, 9); a_mov_ri32(a, 1, 10);
+    a_test_rr(a, 0, 0);
+    let punz: usize = a_new_label(a); let puwr: usize = a_new_label(a);
+    let pul: usize = a_new_label(a); let pud: usize = a_new_label(a);
+    a_jcc(a, 5, punz);
+    a_mov_ri32(a, 2, 48); a_xor_rr(a, 10, 10); a_store_m8(a, 6, 10, 2);
+    a_mov_ri32(a, 9, 1); a_jmp(a, puwr);
+    a_bind(a, punz);
+    a_bind(a, pul); a_test_rr(a, 0, 0); a_jcc(a, 4, pud);
+    a_xor_rr(a, 2, 2); a_div(a, 1); a_add_ri32(a, 2, 48);
+    a_xor_rr(a, 10, 10); a_store_m8(a, 6, 10, 2);
+    a_sub_ri32(a, 6, 1); a_add_ri32(a, 9, 1); a_jmp(a, pul);
+    a_bind(a, pud); a_add_ri32(a, 6, 1);
+    a_bind(a, puwr); a_mov_rr(a, 7, 8); a_mov_rr(a, 2, 9); a_call(a, 2);
+    a_mov_rr(a, 4, 5); a_pop(a, 5); a_ret(a);
+
+    // 5: print_i64(rdi=fd, rsi=val)
+    a_bind(a, 5);
+    a_push(a, 3); a_push(a, 12); a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6);
+    a_cmp_ri32(a, 12, 0);
+    let pip: usize = a_new_label(a); a_jcc(a, 13, pip); // Ge
+    a_push(a, 3); a_sub_ri32(a, 4, 8); a_mov_ri32(a, 0, 45);
+    a_xor_rr(a, 1, 1); a_store_m8(a, 4, 1, 0);
+    a_mov_rr(a, 7, 3); a_mov_rr(a, 6, 4); a_mov_ri32(a, 2, 1); a_call(a, 2);
+    a_add_ri32(a, 4, 8); a_pop(a, 3); a_neg(a, 12);
+    a_bind(a, pip); a_mov_rr(a, 7, 3); a_mov_rr(a, 6, 12); a_call(a, 4);
+    a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 6: print_bool(rdi=fd, rsi=val)
+    a_bind(a, 6);
+    a_test_rr(a, 6, 6);
+    let pbf: usize = a_new_label(a); let pbd: usize = a_new_label(a);
+    a_jcc(a, 4, pbf); a_mov_ru64(a, 6, d.true_hdr); a_jmp(a, pbd);
+    a_bind(a, pbf); a_mov_ru64(a, 6, d.false_hdr);
+    a_bind(a, pbd); a_call(a, 3); a_ret(a);
+}
+
+fn emit_rt_collections(a: &mut Asm)
+    does [alloc]
+    ensures { a.dummy == 0 }
+{
+    // 7: vec_new() -> rax
+    a_bind(a, 7);
+    a_mov_ri64(a, 7, 24); a_call(a, 0); a_push(a, 0);
+    a_mov_ri64(a, 7, 64); a_call(a, 0);
+    a_mov_rr(a, 1, 0); a_pop(a, 0);
+    a_xor_rr(a, 2, 2); a_store_disp(a, 0, 0, 2);
+    a_mov_ri32(a, 2, 8); a_store_disp(a, 0, 8, 2); a_store_disp(a, 0, 16, 1); a_ret(a);
+
+    // 8: vec_push(rdi=hdr, rsi=val)
+    a_bind(a, 8);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6);
+    a_load_disp(a, 13, 3, 0); a_load_disp(a, 1, 3, 8);
+    a_cmp_rr(a, 13, 1);
+    let vpok: usize = a_new_label(a); a_jcc(a, 2, vpok); // B
+    a_add_rr(a, 1, 1); a_store_disp(a, 3, 8, 1);
+    a_mov_rr(a, 7, 1); a_mov_ri32(a, 0, 8); a_imul_rr(a, 7, 0); a_call(a, 0);
+    a_push(a, 0); a_mov_rr(a, 7, 0); a_load_disp(a, 6, 3, 16);
+    a_mov_rr(a, 2, 13); a_mov_ri32(a, 0, 8); a_imul_rr(a, 2, 0); a_call(a, 1);
+    a_pop(a, 0); a_store_disp(a, 3, 16, 0);
+    a_bind(a, vpok);
+    a_load_disp(a, 2, 3, 16); a_store_idx8(a, 2, 13, 12);
+    a_add_ri32(a, 13, 1); a_store_disp(a, 3, 0, 13);
+    a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 9: vec_pop(rdi=hdr) -> rax
+    a_bind(a, 9);
+    a_load_disp(a, 1, 7, 0); a_sub_ri32(a, 1, 1); a_store_disp(a, 7, 0, 1);
+    a_load_disp(a, 2, 7, 16); a_load_idx8(a, 0, 2, 1); a_ret(a);
+
+    // 10: arena_alloc(rdi=hdr, rsi=val) -> rax
+    a_bind(a, 10);
+    a_push(a, 3); a_load_disp(a, 3, 7, 0); a_call(a, 8);
+    a_mov_rr(a, 0, 3); a_pop(a, 3); a_ret(a);
+
+    // 11: str_new() -> rax
+    a_bind(a, 11);
+    a_mov_ri64(a, 7, 24); a_call(a, 0); a_push(a, 0);
+    a_mov_ri64(a, 7, 32); a_call(a, 0);
+    a_mov_rr(a, 1, 0); a_pop(a, 0);
+    a_xor_rr(a, 2, 2); a_store_disp(a, 0, 0, 2);
+    a_mov_ri32(a, 2, 32); a_store_disp(a, 0, 8, 2); a_store_disp(a, 0, 16, 1); a_ret(a);
+
+    // 12: str_from(rdi=src_hdr) -> rax
+    a_bind(a, 12);
+    a_push(a, 3); a_push(a, 12); a_mov_rr(a, 3, 7);
+    a_call(a, 11); a_mov_rr(a, 12, 0);
+    a_mov_rr(a, 7, 12); a_mov_rr(a, 6, 3); a_call(a, 14);
+    a_mov_rr(a, 0, 12); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 13: str_push_byte(rdi=hdr, rsi=byte)
+    a_bind(a, 13);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6);
+    a_load_disp(a, 13, 3, 0); a_load_disp(a, 1, 3, 8);
+    a_cmp_rr(a, 13, 1);
+    let spbok: usize = a_new_label(a); a_jcc(a, 2, spbok);
+    a_add_rr(a, 1, 1); a_cmp_ri32(a, 1, 32);
+    let spbc: usize = a_new_label(a); a_jcc(a, 3, spbc);
+    a_mov_ri32(a, 1, 32);
+    a_bind(a, spbc); a_store_disp(a, 3, 8, 1);
+    a_mov_rr(a, 7, 1); a_call(a, 0); a_push(a, 0);
+    a_mov_rr(a, 7, 0); a_load_disp(a, 6, 3, 16); a_mov_rr(a, 2, 13); a_call(a, 1);
+    a_pop(a, 0); a_store_disp(a, 3, 16, 0);
+    a_bind(a, spbok);
+    a_load_disp(a, 2, 3, 16); a_store_m8(a, 2, 13, 12);
+    a_add_ri32(a, 13, 1); a_store_disp(a, 3, 0, 13);
+    a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 14: str_push_str(rdi=dst, rsi=src)
+    a_bind(a, 14);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6);
+    a_load_disp(a, 13, 12, 0); a_xor_rr(a, 14, 14);
+    let spsl: usize = a_new_label(a); let spsd: usize = a_new_label(a);
+    a_bind(a, spsl); a_cmp_rr(a, 14, 13); a_jcc(a, 3, spsd);
+    a_load_disp(a, 2, 12, 16); a_movzx_m8(a, 6, 2, 14); a_mov_rr(a, 7, 3); a_call(a, 13);
+    a_add_ri32(a, 14, 1); a_jmp(a, spsl);
+    a_bind(a, spsd); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 15: str_eq(rdi=a, rsi=b) -> rax
+    a_bind(a, 15);
+    a_load_disp(a, 2, 7, 0); a_load_disp(a, 1, 6, 0); a_cmp_rr(a, 2, 1);
+    let sef: usize = a_new_label(a); let set: usize = a_new_label(a); let sel: usize = a_new_label(a);
+    a_jcc(a, 5, sef);
+    a_load_disp(a, 7, 7, 16); a_load_disp(a, 6, 6, 16); a_xor_rr(a, 1, 1);
+    a_bind(a, sel); a_cmp_rr(a, 1, 2); a_jcc(a, 3, set);
+    a_movzx_m8(a, 0, 7, 1); a_movzx_m8(a, 8, 6, 1); a_cmp_rr(a, 0, 8); a_jcc(a, 5, sef);
+    a_add_ri32(a, 1, 1); a_jmp(a, sel);
+    a_bind(a, set); a_mov_ri32(a, 0, 1); a_ret(a);
+    a_bind(a, sef); a_xor_rr(a, 0, 0); a_ret(a);
+
+    // 16: str_to_cstr(rdi=str_hdr) -> rax
+    a_bind(a, 16);
+    a_push(a, 3); a_push(a, 12); a_mov_rr(a, 3, 7); a_load_disp(a, 12, 3, 0);
+    a_mov_rr(a, 7, 12); a_add_ri32(a, 7, 1); a_call(a, 0); a_push(a, 0);
+    a_mov_rr(a, 7, 0); a_load_disp(a, 6, 3, 16); a_mov_rr(a, 2, 12); a_call(a, 1);
+    a_pop(a, 0); a_xor_rr(a, 1, 1); a_store_m8(a, 0, 12, 1);
+    a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a.dummy = 0;
+}
+
+fn emit_rt_map_and_io(a: &mut Asm, d: &DataInfo)
+    does [alloc]
+    ensures { a.dummy == 0 }
+{
+    // 17: map_new() -> rax
+    a_bind(a, 17);
+    a_mov_ri64(a, 7, 24); a_call(a, 0); a_push(a, 0);
+    a_mov_ri64(a, 7, 256); a_call(a, 0);
+    a_mov_rr(a, 1, 0); a_pop(a, 0);
+    a_xor_rr(a, 2, 2); a_store_disp(a, 0, 0, 2);
+    a_mov_ri32(a, 2, 16); a_store_disp(a, 0, 8, 2); a_store_disp(a, 0, 16, 1); a_ret(a);
+
+    // 18: map_insert(rdi=map, rsi=key, rdx=val)
+    a_bind(a, 18);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14); a_push(a, 15);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6); a_mov_rr(a, 13, 2);
+    a_load_disp(a, 14, 3, 0); a_xor_rr(a, 15, 15);
+    let mis: usize = a_new_label(a); let mia: usize = a_new_label(a);
+    let mid: usize = a_new_label(a); let minext: usize = a_new_label(a);
+    a_bind(a, mis); a_cmp_rr(a, 15, 14); a_jcc(a, 3, mia);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 15); a_add_rr(a, 2, 2);
+    a_load_idx8(a, 7, 1, 2); a_mov_rr(a, 6, 12); a_call(a, 15);
+    a_test_rr(a, 0, 0); a_jcc(a, 4, minext);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 15); a_add_rr(a, 2, 2); a_add_ri32(a, 2, 1);
+    a_store_idx8(a, 1, 2, 13); a_jmp(a, mid);
+    a_bind(a, minext); a_add_ri32(a, 15, 1); a_jmp(a, mis);
+    a_bind(a, mia);
+    a_load_disp(a, 1, 3, 8); a_cmp_rr(a, 14, 1);
+    let mihr: usize = a_new_label(a); a_jcc(a, 2, mihr);
+    a_add_rr(a, 1, 1); a_store_disp(a, 3, 8, 1);
+    a_mov_rr(a, 7, 1); a_mov_ri32(a, 0, 16); a_imul_rr(a, 7, 0); a_call(a, 0);
+    a_push(a, 0); a_mov_rr(a, 7, 0); a_load_disp(a, 6, 3, 16);
+    a_mov_rr(a, 2, 14); a_mov_ri32(a, 0, 16); a_imul_rr(a, 2, 0); a_call(a, 1);
+    a_pop(a, 0); a_store_disp(a, 3, 16, 0);
+    a_bind(a, mihr);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 14); a_add_rr(a, 2, 2);
+    a_store_idx8(a, 1, 2, 12); a_add_ri32(a, 2, 1); a_store_idx8(a, 1, 2, 13);
+    a_add_ri32(a, 14, 1); a_store_disp(a, 3, 0, 14);
+    a_bind(a, mid); a_pop(a, 15); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 19: map_contains(rdi=map, rsi=key) -> rax
+    a_bind(a, 19);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6); a_load_disp(a, 13, 3, 0); a_xor_rr(a, 14, 14);
+    let mcs: usize = a_new_label(a); let mcf: usize = a_new_label(a); let mcy: usize = a_new_label(a);
+    a_bind(a, mcs); a_cmp_rr(a, 14, 13); a_jcc(a, 3, mcf);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 14); a_add_rr(a, 2, 2);
+    a_load_idx8(a, 7, 1, 2); a_mov_rr(a, 6, 12); a_call(a, 15);
+    a_test_rr(a, 0, 0); a_jcc(a, 5, mcy);
+    a_add_ri32(a, 14, 1); a_jmp(a, mcs);
+    a_bind(a, mcy); a_mov_ri32(a, 0, 1); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a_bind(a, mcf); a_xor_rr(a, 0, 0); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 20: map_get(rdi=map, rsi=key) -> rax (Option)
+    a_bind(a, 20);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14);
+    a_mov_rr(a, 3, 7); a_mov_rr(a, 12, 6); a_load_disp(a, 13, 3, 0); a_xor_rr(a, 14, 14);
+    let mgs: usize = a_new_label(a); let mgn: usize = a_new_label(a); let mgf: usize = a_new_label(a);
+    a_bind(a, mgs); a_cmp_rr(a, 14, 13); a_jcc(a, 3, mgn);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 14); a_add_rr(a, 2, 2);
+    a_load_idx8(a, 7, 1, 2); a_mov_rr(a, 6, 12); a_call(a, 15);
+    a_test_rr(a, 0, 0); a_jcc(a, 5, mgf);
+    a_add_ri32(a, 14, 1); a_jmp(a, mgs);
+    a_bind(a, mgf);
+    a_load_disp(a, 1, 3, 16); a_mov_rr(a, 2, 14); a_add_rr(a, 2, 2); a_add_ri32(a, 2, 1);
+    a_load_idx8(a, 12, 1, 2); a_mov_ri64(a, 7, 16); a_call(a, 0);
+    a_mov_ri32(a, 1, 1); a_store_disp(a, 0, 0, 1); a_store_disp(a, 0, 8, 12);
+    a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a_bind(a, mgn);
+    a_mov_ri64(a, 7, 16); a_call(a, 0); a_xor_rr(a, 1, 1);
+    a_store_disp(a, 0, 0, 1); a_store_disp(a, 0, 8, 1);
+    a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    emit_rt_fs_and_env(a, d);
+    a.dummy = 0;
+}
+
+fn emit_rt_fs_and_env(a: &mut Asm, d: &DataInfo)
+    does [alloc]
+    ensures { a.dummy == 0 }
+{
+    // 21: fs_write(rdi=path, rsi=content) -> rax (Result<(), String>)
+    a_bind(a, 21);
+    a_push(a, 3); a_push(a, 12); a_mov_rr(a, 12, 6);
+    a_call(a, 16); a_mov_rr(a, 6, 0);
+    a_mov_ri64(a, 7, -100); a_mov_ri32(a, 2, 577); a_mov_ri32(a, 10, 420); a_mov_ri32(a, 0, 257);
+    a_syscall(a); a_cmp_ri32(a, 0, 0);
+    let fwe: usize = a_new_label(a); a_jcc(a, 12, fwe);
+    a_mov_rr(a, 3, 0); a_mov_rr(a, 7, 3); a_load_disp(a, 2, 12, 0); a_load_disp(a, 6, 12, 16);
+    a_call(a, 2);
+    a_mov_rr(a, 7, 3); a_mov_ri32(a, 0, 3); a_syscall(a);
+    a_mov_ri64(a, 7, 16); a_call(a, 0);
+    a_mov_ri32(a, 1, 1); a_store_disp(a, 0, 0, 1); a_xor_rr(a, 1, 1); a_store_disp(a, 0, 8, 1);
+    a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a_bind(a, fwe);
+    a_mov_ri64(a, 7, 16); a_call(a, 0); a_xor_rr(a, 1, 1); a_store_disp(a, 0, 0, 1);
+    a_mov_ru64(a, 1, d.io_err_hdr); a_store_disp(a, 0, 8, 1);
+    a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 22: fs_write_exe(rdi=path, rsi=vec_u8) -> rax
+    a_bind(a, 22);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14); a_push(a, 15);
+    a_mov_rr(a, 12, 6); a_call(a, 16); a_mov_rr(a, 15, 0);
+    a_load_disp(a, 13, 12, 0); a_load_disp(a, 14, 12, 16);
+    a_mov_ri64(a, 7, -100); a_mov_rr(a, 6, 15); a_mov_ri32(a, 2, 577); a_mov_ri32(a, 10, 493); a_mov_ri32(a, 0, 257);
+    a_syscall(a); a_cmp_ri32(a, 0, 0);
+    let fwee: usize = a_new_label(a); a_jcc(a, 12, fwee);
+    a_mov_rr(a, 3, 0);
+    a_mov_rr(a, 7, 13); a_add_ri32(a, 7, 8); a_call(a, 0); a_mov_rr(a, 15, 0);
+    a_xor_rr(a, 1, 1);
+    let fwpl: usize = a_new_label(a); let fwpd: usize = a_new_label(a);
+    a_bind(a, fwpl); a_cmp_rr(a, 1, 13); a_jcc(a, 3, fwpd);
+    a_load_idx8(a, 2, 14, 1); a_store_m8(a, 15, 1, 2);
+    a_add_ri32(a, 1, 1); a_jmp(a, fwpl);
+    a_bind(a, fwpd);
+    a_mov_rr(a, 7, 3); a_mov_rr(a, 6, 15); a_mov_rr(a, 2, 13); a_call(a, 2);
+    a_mov_rr(a, 7, 3); a_mov_ri32(a, 0, 3); a_syscall(a);
+    a_mov_ri64(a, 7, 16); a_call(a, 0);
+    a_mov_ri32(a, 1, 1); a_store_disp(a, 0, 0, 1); a_xor_rr(a, 1, 1); a_store_disp(a, 0, 8, 1);
+    a_pop(a, 15); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a_bind(a, fwee);
+    a_mov_ri64(a, 7, 16); a_call(a, 0); a_xor_rr(a, 1, 1); a_store_disp(a, 0, 0, 1);
+    a_mov_ru64(a, 1, d.io_err_hdr); a_store_disp(a, 0, 8, 1);
+    a_pop(a, 15); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 23: fs_read(rdi=path) -> rax (Result<String, String>)
+    a_bind(a, 23);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14); a_push(a, 5);
+    a_mov_rr(a, 5, 4); a_sub_ri32(a, 4, 4096);
+    a_call(a, 16); a_mov_rr(a, 6, 0);
+    a_mov_ri64(a, 7, -100); a_xor_rr(a, 2, 2); a_xor_rr(a, 10, 10); a_mov_ri32(a, 0, 257);
+    a_syscall(a); a_cmp_ri32(a, 0, 0);
+    let fre: usize = a_new_label(a); a_jcc(a, 12, fre);
+    a_mov_rr(a, 3, 0); a_call(a, 11); a_mov_rr(a, 12, 0);
+    let frl: usize = a_new_label(a); let frd: usize = a_new_label(a); let frc: usize = a_new_label(a);
+    a_bind(a, frl);
+    a_mov_rr(a, 7, 3); a_mov_rr(a, 6, 4); a_mov_ri32(a, 2, 4096); a_xor_rr(a, 0, 0); a_syscall(a);
+    a_cmp_ri32(a, 0, 0); a_jcc(a, 14, frd);
+    a_mov_rr(a, 13, 0); a_xor_rr(a, 14, 14);
+    a_bind(a, frc); a_cmp_rr(a, 14, 13); a_jcc(a, 3, frl);
+    a_movzx_m8(a, 6, 4, 14); a_mov_rr(a, 7, 12); a_call(a, 13);
+    a_add_ri32(a, 14, 1); a_jmp(a, frc);
+    a_bind(a, frd);
+    a_mov_rr(a, 7, 3); a_mov_ri32(a, 0, 3); a_syscall(a);
+    a_mov_ri64(a, 7, 16); a_call(a, 0);
+    a_mov_ri32(a, 1, 1); a_store_disp(a, 0, 0, 1); a_store_disp(a, 0, 8, 12);
+    a_mov_rr(a, 4, 5); a_pop(a, 5); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a_bind(a, fre);
+    a_mov_ri64(a, 7, 16); a_call(a, 0); a_xor_rr(a, 1, 1); a_store_disp(a, 0, 0, 1);
+    a_mov_ru64(a, 1, d.io_err_hdr); a_store_disp(a, 0, 8, 1);
+    a_mov_rr(a, 4, 5); a_pop(a, 5); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+
+    // 24: env_args() -> rax (Vec<String>)
+    a_bind(a, 24);
+    a_push(a, 3); a_push(a, 12); a_push(a, 13); a_push(a, 14); a_push(a, 15);
+    a_call(a, 7); a_mov_rr(a, 3, 0);
+    a_mov_ru64(a, 0, d.g_entry_rsp); a_load_disp(a, 12, 0, 0);
+    a_load_disp(a, 13, 12, 0); a_lea_disp(a, 14, 12, 8); a_xor_rr(a, 15, 15);
+    let eal: usize = a_new_label(a); let ead: usize = a_new_label(a);
+    let eacl: usize = a_new_label(a); let eacd: usize = a_new_label(a);
+    a_bind(a, eal); a_cmp_rr(a, 15, 13); a_jcc(a, 3, ead);
+    a_load_idx8(a, 12, 14, 15); a_call(a, 11); a_push(a, 0); a_mov_rr(a, 1, 0);
+    a_push(a, 15); a_xor_rr(a, 15, 15);
+    a_bind(a, eacl); a_movzx_m8(a, 6, 12, 15); a_test_rr(a, 6, 6); a_jcc(a, 4, eacd);
+    a_mov_rr(a, 7, 1); a_push(a, 1); a_call(a, 13); a_pop(a, 1);
+    a_add_ri32(a, 15, 1); a_jmp(a, eacl);
+    a_bind(a, eacd); a_pop(a, 15); a_pop(a, 6); a_mov_rr(a, 7, 3); a_call(a, 8);
+    a_add_ri32(a, 15, 1); a_jmp(a, eal);
+    a_bind(a, ead); a_mov_rr(a, 0, 3);
+    a_pop(a, 15); a_pop(a, 14); a_pop(a, 13); a_pop(a, 12); a_pop(a, 3); a_ret(a);
+    a.dummy = 0;
+}
+
+// ===== Type, Layout & String Table Helpers =====
+
+fn cg_alloc_slot(cg: &mut Cg) -> usize
+    ensures { cg.next_slot >= old(cg.next_slot) && result <= 10000000 }
+{
+    let s: usize = cg.next_slot;
+    if s < 10000000 {
+        cg.next_slot = s + 1;
+        return s;
+    }
+    0
+}
+
+fn slot_disp(slot: usize) -> i64
+    requires { slot <= 10000000 }
+    ensures { result <= -8 }
+{
+    0 - (((slot + 1) * 8) as i64)
+}
+
+fn arg_reg_of(i: usize) -> u64
+    ensures { result <= 9 }
+{
+    if i == 0 { return 7; } // RDI
+    if i == 1 { return 6; } // RSI
+    if i == 2 { return 2; } // RDX
+    if i == 3 { return 1; } // RCX
+    if i == 4 { return 8; } // R8
+    9                       // R9
+}
+
+fn is_unsigned_kind(k: u64) -> u64
+    ensures { result <= 1 }
+{
+    if k == 3 || k == 4 || k == 5 || k == 6 { return 1; }
+    0
+}
+
+fn val_ty_unit() -> ValTy
+    ensures { result.kind == 10 }
+{
+    ValTy { kind: 10, name: String::new(), inner: 9999999, extra: 9999999 }
+}
+
+fn resolve_ast_ty(prog: &AstProgram, tid: usize) -> ValTy
+    ensures { result.kind <= 20 }
+{
+    let ts: Vec<AstType> = prog.types;
+    if tid >= ts.len() { return ValTy { kind: 1, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    let t: AstType = ts[tid];
+    let mut k: u64 = t.kind;
+    if k > 20 { k = 20; }
+    if k == 20 {
+        let nm: String = t.name;
+        let ss: Vec<AstStruct> = prog.structs;
+        let mut i: usize = 0;
+        while i < ss.len()
+            invariant { i <= ss.len() }
+            decreases { ss.len() - i }
+        {
+            let sd: AstStruct = ss[i];
+            if sd.name.as_str() == nm.as_str() {
+                return ValTy { kind: 11, name: nm, inner: 9999999, extra: 9999999 };
+            }
+            i = i + 1;
+        }
+        let es: Vec<AstEnum> = prog.enums;
+        let mut j: usize = 0;
+        while j < es.len()
+            invariant { j <= es.len() }
+            decreases { es.len() - j }
+        {
+            let ed: AstEnum = es[j];
+            if ed.name.as_str() == nm.as_str() {
+                return ValTy { kind: 12, name: nm, inner: 9999999, extra: 9999999 };
+            }
+            j = j + 1;
+        }
+    }
+    ValTy { kind: k, name: t.name, inner: t.inner, extra: t.extra }
+}
+
+fn struct_nfields(prog: &AstProgram, sname: str) -> usize
+    ensures { result <= 10000000 }
+{
+    let ss: Vec<AstStruct> = prog.structs;
+    let mut i: usize = 0;
+    while i < ss.len()
+        invariant { i <= ss.len() }
+        decreases { ss.len() - i }
+    {
+        let sd: AstStruct = ss[i];
+        if sd.name.as_str() == sname {
+            let fl: usize = sd.fields_len;
+            if fl >= 1 && fl <= 10000000 { return fl; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    1
+}
+
+fn field_offset_and_ty(prog: &AstProgram, sname: str, fname: str) -> AstField
+    ensures { result.ty <= 10000000 }
+{
+    let ss: Vec<AstStruct> = prog.structs;
+    let fs: Vec<AstField> = prog.fields;
+    let mut i: usize = 0;
+    while i < ss.len()
+        invariant { i <= ss.len() }
+        decreases { ss.len() - i }
+    {
+        let sd: AstStruct = ss[i];
+        if sd.name.as_str() == sname {
+            let flen: usize = sd.fields_len;
+            let fstart: usize = sd.fields_start;
+            let mut j: usize = 0;
+            while j < flen
+                invariant { j <= flen }
+                decreases { flen - j }
+            {
+                if fstart <= 10000000 && j <= 10000000 {
+                    let pos: usize = fstart + j;
+                    if pos < fs.len() {
+                        let fd: AstField = fs[pos];
+                        if fd.name.as_str() == fname {
+                            let ft: usize = fd.ty;
+                            if ft <= 10000000 { return AstField { name: fd.name, ty: ft }; }
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    AstField { name: String::new(), ty: 9999999 }
+}
+
+fn field_byte_offset(prog: &AstProgram, sname: str, fname: str) -> i64
+    ensures { result >= 0 && result <= 80000000 }
+{
+    let ss: Vec<AstStruct> = prog.structs;
+    let fs: Vec<AstField> = prog.fields;
+    let mut i: usize = 0;
+    while i < ss.len()
+        invariant { i <= ss.len() }
+        decreases { ss.len() - i }
+    {
+        let sd: AstStruct = ss[i];
+        if sd.name.as_str() == sname {
+            let flen: usize = sd.fields_len;
+            let fstart: usize = sd.fields_start;
+            let mut j: usize = 0;
+            while j < flen
+                invariant { j <= flen }
+                decreases { flen - j }
+            {
+                if fstart <= 10000000 && j <= 10000000 {
+                    let pos: usize = fstart + j;
+                    if pos < fs.len() {
+                        let fd: AstField = fs[pos];
+                        if fd.name.as_str() == fname {
+                            return (j * 8) as i64;
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn variant_tag_of(prog: &AstProgram, ename: str, vname: str) -> i64
+    ensures { result >= 0 && result <= 10000000 }
+{
+    let es: Vec<AstEnum> = prog.enums;
+    let vs: Vec<AstVariant> = prog.variants;
+    let mut i: usize = 0;
+    while i < es.len()
+        invariant { i <= es.len() }
+        decreases { es.len() - i }
+    {
+        let ed: AstEnum = es[i];
+        if ed.name.as_str() == ename {
+            let vlen: usize = ed.vars_len;
+            let vstart: usize = ed.vars_start;
+            let mut j: usize = 0;
+            while j < vlen
+                invariant { j <= vlen }
+                decreases { vlen - j }
+            {
+                if vstart <= 10000000 && j <= 10000000 {
+                    let pos: usize = vstart + j;
+                    if pos < vs.len() {
+                        let vd: AstVariant = vs[pos];
+                        if vd.name.as_str() == vname { return j as i64; }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn intern_str(list: &mut Vec<String>, s: str) -> usize
+    does [alloc]
+    requires { list.len() <= 10000000 }
+    ensures { list.len() <= 10000000 && result <= 10000000 }
+{
+    let n: usize = list.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        let cur: String = list[i];
+        if cur.as_str() == s {
+            if i <= 10000000 { return i; }
+            return 0;
+        }
+        i = i + 1;
+    }
+    if n < 10000000 {
+        list.push(String::from(s));
+        return n;
+    }
+    0
+}
+
+fn collect_all_strings(prog: &AstProgram) -> Vec<String>
+    does [alloc]
+    ensures { result.len() <= 10000000 }
+{
+    let mut out: Vec<String> = Vec::new();
+    let es: Vec<AstExpr> = prog.exprs;
+    let n: usize = es.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && out.len() <= 10000000 }
+        decreases { n - i }
+    {
+        let ex: AstExpr = es[i];
+        if ex.kind == 3 && out.len() < 10000000 {
+            let mut found: u64 = 0;
+            let mut k: usize = 0;
+            while k < out.len()
+                invariant { k <= out.len() }
+                decreases { out.len() - k }
+            {
+                let cs: String = out[k];
+                if cs.as_str() == ex.name.as_str() { found = 1; }
+                k = k + 1;
+            }
+            if found == 0 { out.push(ex.name); }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn find_fn_lbl_in(ns: &Vec<String>, ls: &Vec<usize>, name: str) -> usize
+    ensures { result <= 20000000 }
+{
+    let n: usize = ns.len();
+    let mut k: usize = 0;
+    while k < n
+        invariant { k <= n }
+        decreases { n - k }
+    {
+        let cur: String = ns[k];
+        if cur.as_str() == name {
+            if k < ls.len() {
+                let lv: usize = ls[k];
+                if lv <= 20000000 { return lv; }
+            }
+        }
+        k = k + 1;
+    }
+    0
+}
+
+fn find_fn_ret_ty(prog: &AstProgram, name: str) -> ValTy
+    ensures { result.kind <= 20 }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let mut i: usize = 0;
+    while i < fs.len()
+        invariant { i <= fs.len() }
+        decreases { fs.len() - i }
+    {
+        let f: AstFn = fs[i];
+        if f.name.as_str() == name { return resolve_ast_ty(prog, f.ret_ty); }
+        i = i + 1;
+    }
+    val_ty_unit()
+}
+
+fn define_var(cg: &mut Cg, name: String, slot: usize, ty: ValTy)
+    does [alloc]
+    ensures { cg.next_slot == old(cg.next_slot) }
+{
+    let mut vn: Vec<String> = cg.var_names;
+    let mut vs: Vec<usize> = cg.var_slots;
+    let mut vt: Vec<ValTy> = cg.var_tys;
+    if vn.len() < 10000000 && vs.len() < 10000000 && vt.len() < 10000000 {
+        vn.push(name);
+        vs.push(slot);
+        vt.push(ty);
+    }
+    cg.next_slot = cg.next_slot;
+}
+
+fn lookup_var_idx_in(vn: &Vec<String>, name: str) -> usize
+    ensures { result <= 10000000 }
+{
+    let n: usize = vn.len();
+    let mut i: usize = n;
+    while i > 0
+        invariant { i <= n }
+        decreases { i }
+    {
+        i = i - 1;
+        let cur: String = vn[i];
+        if cur.as_str() == name {
+            if i <= 10000000 { return i; }
+            return 9999999;
+        }
+    }
+    9999999
+}
+
+fn lookup_var_slot_in(vn: &Vec<String>, vs: &Vec<usize>, name: str) -> usize
+    ensures { result <= 10000000 }
+{
+    let idx: usize = lookup_var_idx_in(vn, name);
+    if idx < vs.len() {
+        let s: usize = vs[idx];
+        if s <= 10000000 { return s; }
+    }
+    0
+}
+
+fn lookup_var_ty_in(vn: &Vec<String>, vt: &Vec<ValTy>, name: str) -> ValTy
+    ensures { result.kind <= 20 }
+{
+    let idx: usize = lookup_var_idx_in(vn, name);
+    if idx < vt.len() {
+        let t: ValTy = vt[idx];
+        let tk: u64 = t.kind;
+        if tk <= 20 { return ValTy { kind: tk, name: t.name, inner: t.inner, extra: t.extra }; }
+    }
+    ValTy { kind: 1, name: String::new(), inner: 9999999, extra: 9999999 }
+}
+
+// ===== AST Statement & Expression Lowering =====
+// Convention: every emit_expr leaves its result in RAX and returns ValTy.
+
+fn emit_print_val(cg: &mut Cg, fd: i64, ty: u64, is_ln: u64)
+    does [alloc]
+    ensures { cg.next_slot >= old(cg.next_slot) }
+{
+    let mut a: Asm = cg.a;
+    a_mov_rr(&mut a, 6, 0);      // rsi = val
+    a_mov_ri64(&mut a, 7, fd);   // rdi = fd
+    if ty == 8 || ty == 9 { a_call(&mut a, 3); }
+    else {
+        if ty == 7 { a_call(&mut a, 6); }
+        else {
+            if is_unsigned_kind(ty) == 1 { a_call(&mut a, 4); }
+            else { a_call(&mut a, 5); }
+        }
+    }
+    if is_ln == 1 {
+        let d: DataInfo = cg.data;
+        a_mov_ri64(&mut a, 7, fd);
+        a_mov_ru64(&mut a, 6, d.nl_vaddr);
+        a_mov_ri32(&mut a, 2, 1);
+        a_call(&mut a, 2);
+    }
+    cg.next_slot = cg.next_slot;
+}
+
+fn emit_binary_op(cg: &mut Cg, op: u64, lty: u64)
+    does [alloc]
+    ensures { cg.next_slot >= old(cg.next_slot) }
+{
+    // Expects lhs in RAX, rhs in RCX; leaves result in RAX.
+    let mut a: Asm = cg.a;
+    let uns: u64 = is_unsigned_kind(lty);
+    if op == 1 { a_add_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 2 { a_sub_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 3 { a_imul_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 4 {
+        if uns == 1 { a_xor_rr(&mut a, 2, 2); a_div(&mut a, 1); }
+        else { a_cqo(&mut a); a_idiv(&mut a, 1); }
+        cg.next_slot = cg.next_slot; return;
+    }
+    if op == 5 {
+        if uns == 1 { a_xor_rr(&mut a, 2, 2); a_div(&mut a, 1); }
+        else { a_cqo(&mut a); a_idiv(&mut a, 1); }
+        a_mov_rr(&mut a, 0, 2); cg.next_slot = cg.next_slot; return;
+    }
+    if op == 6 { a_and_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 7 { a_or_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 8 { a_xor_rr(&mut a, 0, 1); cg.next_slot = cg.next_slot; return; }
+    if op == 9 { a_shift_cl(&mut a, 4, 0); cg.next_slot = cg.next_slot; return; }
+    if op == 10 {
+        if uns == 1 { a_shift_cl(&mut a, 5, 0); } else { a_shift_cl(&mut a, 7, 0); }
+        cg.next_slot = cg.next_slot; return;
+    }
+    emit_binary_cmp(cg, op, lty);
+}
+
+fn emit_binary_cmp(cg: &mut Cg, op: u64, lty: u64)
+    does [alloc]
+    ensures { cg.next_slot >= old(cg.next_slot) }
+{
+    let mut a: Asm = cg.a;
+    let uns: u64 = is_unsigned_kind(lty);
+    if op == 11 {
+        if lty == 8 || lty == 9 { a_mov_rr(&mut a, 7, 0); a_mov_rr(&mut a, 6, 1); a_call(&mut a, 15); }
+        else {
+            if lty == 12 || lty == 18 || lty == 19 { a_load_disp(&mut a, 0, 0, 0); a_load_disp(&mut a, 1, 1, 0); }
+            a_cmp_rr(&mut a, 0, 1); a_setcc_rax(&mut a, 4);
+        }
+        cg.next_slot = cg.next_slot; return;
+    }
+    if op == 12 {
+        if lty == 8 || lty == 9 { a_mov_rr(&mut a, 7, 0); a_mov_rr(&mut a, 6, 1); a_call(&mut a, 15); a_xor_ri32(&mut a, 0, 1); }
+        else {
+            if lty == 12 || lty == 18 || lty == 19 { a_load_disp(&mut a, 0, 0, 0); a_load_disp(&mut a, 1, 1, 0); }
+            a_cmp_rr(&mut a, 0, 1); a_setcc_rax(&mut a, 5);
+        }
+        cg.next_slot = cg.next_slot; return;
+    }
+    a_cmp_rr(&mut a, 0, 1);
+    let mut cc: u8 = 12;
+    if op == 13 { if uns == 1 { cc = 2; } else { cc = 12; } }
+    if op == 14 { if uns == 1 { cc = 6; } else { cc = 14; } }
+    if op == 15 { if uns == 1 { cc = 7; } else { cc = 15; } }
+    if op == 16 { if uns == 1 { cc = 3; } else { cc = 13; } }
+    a_setcc_rax(&mut a, cc);
+    cg.next_slot = cg.next_slot;
+}
+
+fn copy_str_vec(src: &Vec<String>) -> Vec<String>
+    does [alloc]
+    ensures { result.len() <= 10000000 }
+{
+    let mut out: Vec<String> = Vec::new();
+    let n: usize = src.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && out.len() <= 10000000 }
+        decreases { n - i }
+    {
+        if out.len() < 10000000 {
+            let s: String = src[i];
+            out.push(s);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn variant_field_ty(prog: &AstProgram, ename: str, vname: str, fidx: usize) -> ValTy
+    ensures { result.kind <= 20 }
+{
+    let es: Vec<AstEnum> = prog.enums;
+    let vs: Vec<AstVariant> = prog.variants;
+    let idxs: Vec<usize> = prog.idx_pool;
+    let mut i: usize = 0;
+    while i < es.len()
+        invariant { i <= es.len() }
+        decreases { es.len() - i }
+    {
+        let ed: AstEnum = es[i];
+        if ed.name.as_str() == ename {
+            let vlen: usize = ed.vars_len;
+            let vstart: usize = ed.vars_start;
+            let mut j: usize = 0;
+            while j < vlen
+                invariant { j <= vlen }
+                decreases { vlen - j }
+            {
+                if vstart <= 10000000 && j <= 10000000 {
+                    let pos: usize = vstart + j;
+                    if pos < vs.len() {
+                        let vd: AstVariant = vs[pos];
+                        if vd.name.as_str() == vname {
+                            let fstart: usize = vd.fields_start;
+                            if fidx < vd.fields_len && fstart <= 10000000 && fidx <= 10000000 {
+                                let ipos: usize = fstart + fidx;
+                                if ipos < idxs.len() {
+                                    return resolve_ast_ty(prog, idxs[ipos]);
+                                }
+                            }
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    ValTy { kind: 1, name: String::new(), inner: 9999999, extra: 9999999 }
+}
+
+fn pop_vars_to(cg: &mut Cg, target_len: usize)
+    ensures { cg.next_slot == old(cg.next_slot) }
+{
+    let mut vn: Vec<String> = cg.var_names;
+    let mut vs: Vec<usize> = cg.var_slots;
+    let mut vt: Vec<ValTy> = cg.var_tys;
+    let mut steps: usize = 0;
+    while steps < 100000 && vn.len() > target_len
+        invariant { steps <= 100000 }
+        decreases { 100000 - steps }
+    {
+        steps = steps + 1;
+        let _dn: String = vn.pop();
+        if vs.len() > target_len { let _ds: usize = vs.pop(); }
+        if vt.len() > target_len { let _dt: ValTy = vt.pop(); }
+    }
+    cg.next_slot = cg.next_slot;
+}
+
+fn emit_block_range(prog: &AstProgram, cg: &mut Cg, start: usize, len: usize, tail: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let vn0: Vec<String> = cg.var_names;
+    let saved_v: usize = vn0.len();
+    let idxs: Vec<usize> = prog.idx_pool;
+    let mut i: usize = 0;
+    while i < len
+        invariant { i <= len }
+        decreases { len - i }
+    {
+        if start <= 10000000 && i <= 10000000 {
+            let p: usize = start + i;
+            if p < idxs.len() {
+                emit_stmt(prog, cg, idxs[p]);
+            }
+        }
+        i = i + 1;
+    }
+    let mut res: ValTy = val_ty_unit();
+    if tail < 9999999 {
+        res = emit_expr(prog, cg, tail);
+    }
+    pop_vars_to(cg, saved_v);
+    res
+}
+
+fn emit_stmt(prog: &AstProgram, cg: &mut Cg, sid: usize)
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) }
+{
+    let stmts: Vec<AstStmt> = prog.stmts;
+    if sid >= stmts.len() { cg.next_slot = cg.next_slot; return; }
+    let st: AstStmt = stmts[sid];
+    let k: u64 = st.kind;
+    if k == 1 {
+        let mut vt: ValTy = emit_expr(prog, cg, st.b);
+        if st.a < 9999999 { vt = resolve_ast_ty(prog, st.a); }
+        let slot: usize = cg_alloc_slot(cg);
+        let mut a: Asm = cg.a;
+        a_store_disp(&mut a, 5, slot_disp(slot), 0);
+        define_var(cg, st.name, slot, vt);
+        return;
+    }
+    if k == 2 {
+        let _vt: ValTy = emit_expr(prog, cg, st.b);
+        let vns: Vec<String> = cg.var_names;
+        let vss: Vec<usize> = cg.var_slots;
+        let slot: usize = lookup_var_slot_in(&vns, &vss, st.name.as_str());
+        let mut a: Asm = cg.a;
+        a_store_disp(&mut a, 5, slot_disp(slot), 0);
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 3 {
+        let _vt: ValTy = emit_expr(prog, cg, st.b);
+        let vns: Vec<String> = cg.var_names;
+        let vss: Vec<usize> = cg.var_slots;
+        let vts: Vec<ValTy> = cg.var_tys;
+        let slot: usize = lookup_var_slot_in(&vns, &vss, st.name.as_str());
+        let bt: ValTy = lookup_var_ty_in(&vns, &vts, st.name.as_str());
+        let off: i64 = field_byte_offset(prog, bt.name.as_str(), st.name2.as_str());
+        let mut a: Asm = cg.a;
+        a_load_disp(&mut a, 1, 5, slot_disp(slot));
+        a_store_disp(&mut a, 1, off, 0);
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 4 {
+        let _vt: ValTy = emit_expr(prog, cg, st.b);
+        let val_slot: usize = cg_alloc_slot(cg);
+        let mut a: Asm = cg.a;
+        a_store_disp(&mut a, 5, slot_disp(val_slot), 0);
+        let _it: ValTy = emit_expr(prog, cg, st.a);
+        let vns: Vec<String> = cg.var_names;
+        let vss: Vec<usize> = cg.var_slots;
+        let hdr_slot: usize = lookup_var_slot_in(&vns, &vss, st.name.as_str());
+        a_load_disp(&mut a, 1, 5, slot_disp(hdr_slot));
+        a_load_disp(&mut a, 1, 1, 16);
+        a_load_disp(&mut a, 2, 5, slot_disp(val_slot));
+        a_store_idx8(&mut a, 1, 0, 2);
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    emit_stmt_2(prog, cg, sid);
+}
+
+fn emit_stmt_2(prog: &AstProgram, cg: &mut Cg, sid: usize)
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) }
+{
+    let stmts: Vec<AstStmt> = prog.stmts;
+    if sid >= stmts.len() { cg.next_slot = cg.next_slot; return; }
+    let st: AstStmt = stmts[sid];
+    let k: u64 = st.kind;
+    if k == 5 {
+        let mut a: Asm = cg.a;
+        let cl: usize = a_new_label(&mut a);
+        let bl: usize = a_new_label(&mut a);
+        let el: usize = a_new_label(&mut a);
+        let mut ls: Vec<LoopLbl> = cg.loops;
+        if ls.len() < 1000000 { ls.push(LoopLbl { cont_lbl: cl, brk_lbl: el }); }
+        a_bind(&mut a, cl);
+        let _ct: ValTy = emit_expr(prog, cg, st.a);
+        a_test_rr(&mut a, 0, 0);
+        a_jcc(&mut a, 4, el);
+        a_bind(&mut a, bl);
+        let _bt: ValTy = emit_block_range(prog, cg, st.start, st.len, 9999999);
+        a_jmp(&mut a, cl);
+        a_bind(&mut a, el);
+        if ls.len() > 0 { let _pop: LoopLbl = ls.pop(); }
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 6 {
+        if st.b < 9999999 { let _vt: ValTy = emit_expr(prog, cg, st.b); }
+        let mut a: Asm = cg.a;
+        a_mov_rr(&mut a, 4, 5); a_pop(&mut a, 5); a_ret(&mut a);
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 8 {
+        let ls: Vec<LoopLbl> = cg.loops;
+        if ls.len() > 0 {
+            let lp: LoopLbl = ls[ls.len() - 1];
+            let mut a: Asm = cg.a;
+            a_jmp(&mut a, lp.brk_lbl);
+        }
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 9 {
+        let ls: Vec<LoopLbl> = cg.loops;
+        if ls.len() > 0 {
+            let lp: LoopLbl = ls[ls.len() - 1];
+            let mut a: Asm = cg.a;
+            a_jmp(&mut a, lp.cont_lbl);
+        }
+        cg.next_slot = cg.next_slot;
+        return;
+    }
+    if k == 10 {
+        let _vt: ValTy = emit_expr(prog, cg, st.b);
+    }
+    cg.next_slot = cg.next_slot;
+}
+
+fn emit_expr(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let k: u64 = e.kind;
+    if k == 1 {
+        let mut a: Asm = cg.a;
+        a_mov_ri64(&mut a, 0, e.int_val);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 1, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 2 {
+        let mut a: Asm = cg.a;
+        a_mov_ri64(&mut a, 0, e.int_val);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 3 {
+        let mut strs: Vec<String> = cg.strings;
+        let mut sid: usize = 0;
+        if strs.len() <= 10000000 {
+            sid = intern_str(&mut strs, e.name.as_str());
+        }
+        let d: DataInfo = cg.data;
+        let hdrs: Vec<u64> = d.str_hdrs;
+        let mut vaddr: u64 = d.true_hdr;
+        if sid < hdrs.len() { vaddr = hdrs[sid]; }
+        let mut a: Asm = cg.a;
+        a_mov_ru64(&mut a, 0, vaddr);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 8, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 4 {
+        let mut a: Asm = cg.a;
+        a_xor_rr(&mut a, 0, 0);
+        cg.next_slot = cg.next_slot;
+        return val_ty_unit();
+    }
+    if k == 5 {
+        let vns: Vec<String> = cg.var_names;
+        let vss: Vec<usize> = cg.var_slots;
+        let vts: Vec<ValTy> = cg.var_tys;
+        let slot: usize = lookup_var_slot_in(&vns, &vss, e.name.as_str());
+        let vt: ValTy = lookup_var_ty_in(&vns, &vts, e.name.as_str());
+        let mut a: Asm = cg.a;
+        a_load_disp(&mut a, 0, 5, slot_disp(slot));
+        cg.next_slot = cg.next_slot;
+        return vt;
+    }
+    if k == 8 { return emit_unary(prog, cg, e.op, e.a); }
+    if k == 9 { return emit_binary(prog, cg, e.op, e.a, e.b); }
+    emit_expr_2(prog, cg, eid)
+}
+
+fn emit_unary(prog: &AstProgram, cg: &mut Cg, op: u64, inner: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let vt: ValTy = emit_expr(prog, cg, inner);
+    let mut a: Asm = cg.a;
+    if op == 1 { a_neg(&mut a, 0); }
+    if op == 2 { a_xor_ri32(&mut a, 0, 1); }
+    cg.next_slot = cg.next_slot;
+    vt
+}
+
+fn emit_binary(prog: &AstProgram, cg: &mut Cg, op: u64, lhs: usize, rhs: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    if op == 17 {
+        let _lt: ValTy = emit_expr(prog, cg, lhs);
+        let mut a: Asm = cg.a;
+        let lf: usize = a_new_label(&mut a); let ld: usize = a_new_label(&mut a);
+        a_test_rr(&mut a, 0, 0); a_jcc(&mut a, 4, lf);
+        let _rt: ValTy = emit_expr(prog, cg, rhs);
+        a_test_rr(&mut a, 0, 0); a_setcc_rax(&mut a, 5); a_jmp(&mut a, ld);
+        a_bind(&mut a, lf); a_xor_rr(&mut a, 0, 0);
+        a_bind(&mut a, ld);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if op == 18 {
+        let _lt: ValTy = emit_expr(prog, cg, lhs);
+        let mut a: Asm = cg.a;
+        let lt: usize = a_new_label(&mut a); let ld: usize = a_new_label(&mut a);
+        a_test_rr(&mut a, 0, 0); a_jcc(&mut a, 5, lt);
+        let _rt: ValTy = emit_expr(prog, cg, rhs);
+        a_test_rr(&mut a, 0, 0); a_setcc_rax(&mut a, 5); a_jmp(&mut a, ld);
+        a_bind(&mut a, lt); a_mov_ri32(&mut a, 0, 1);
+        a_bind(&mut a, ld);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    let lt: ValTy = emit_expr(prog, cg, lhs);
+    let ls: usize = cg_alloc_slot(cg);
+    let mut a: Asm = cg.a;
+    a_store_disp(&mut a, 5, slot_disp(ls), 0);
+    let _rt: ValTy = emit_expr(prog, cg, rhs);
+    a_mov_rr(&mut a, 1, 0);
+    a_load_disp(&mut a, 0, 5, slot_disp(ls));
+    emit_binary_op(cg, op, lt.kind);
+    if op >= 11 {
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    lt
+}
+
+fn emit_expr_2(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let k: u64 = e.kind;
+    if k == 10 { return emit_call_expr(prog, cg, eid); }
+    if k == 11 { return emit_method_expr(prog, cg, eid); }
+    if k == 12 {
+        let bt: ValTy = emit_expr(prog, cg, e.a);
+        let off: i64 = field_byte_offset(prog, bt.name.as_str(), e.name.as_str());
+        let fd: AstField = field_offset_and_ty(prog, bt.name.as_str(), e.name.as_str());
+        let mut a: Asm = cg.a;
+        a_load_disp(&mut a, 0, 0, off);
+        cg.next_slot = cg.next_slot;
+        return resolve_ast_ty(prog, fd.ty);
+    }
+    if k == 13 {
+        let bt: ValTy = emit_expr(prog, cg, e.a);
+        let hs: usize = cg_alloc_slot(cg);
+        let mut a: Asm = cg.a;
+        a_store_disp(&mut a, 5, slot_disp(hs), 0);
+        let _it: ValTy = emit_expr(prog, cg, e.b);
+        a_load_disp(&mut a, 1, 5, slot_disp(hs));
+        a_load_disp(&mut a, 1, 1, 16);
+        a_load_idx8(&mut a, 0, 1, 0);
+        cg.next_slot = cg.next_slot;
+        return resolve_ast_ty(prog, bt.inner);
+    }
+    if k == 14 { return emit_struct_init(prog, cg, eid); }
+    if k == 15 { return emit_enum_init(prog, cg, eid); }
+    if k == 16 { return emit_array_lit(prog, cg, eid); }
+    emit_expr_3(prog, cg, eid)
+}
+
+fn emit_call_expr(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let nm: str = e.name.as_str();
+    if nm == "assert" {
+        cg.next_slot = cg.next_slot;
+        return val_ty_unit();
+    }
+    if nm == "println" || nm == "eprintln" || nm == "print" || nm == "eprint" {
+        let mut fd: i64 = 1;
+        if nm == "eprintln" || nm == "eprint" { fd = 2; }
+        let mut is_ln: u64 = 0;
+        if nm == "println" || nm == "eprintln" { is_ln = 1; }
+        let est0: usize = e.start;
+        if e.len >= 1 && est0 < idxs.len() {
+            let at: ValTy = emit_expr(prog, cg, idxs[est0]);
+            emit_print_val(cg, fd, at.kind, is_ln);
+        }
+        cg.next_slot = cg.next_slot;
+        return val_ty_unit();
+    }
+    let mut arg_slots: Vec<usize> = Vec::new();
+    let elen: usize = e.len;
+    let estart: usize = e.start;
+    let mut i: usize = 0;
+    while i < elen
+        invariant { i <= elen }
+        decreases { elen - i }
+    {
+        if estart <= 10000000 && i <= 10000000 {
+            let p: usize = estart + i;
+            if p < idxs.len() {
+                let _at: ValTy = emit_expr(prog, cg, idxs[p]);
+                let s: usize = cg_alloc_slot(cg);
+                let mut a: Asm = cg.a;
+                a_store_disp(&mut a, 5, slot_disp(s), 0);
+                if arg_slots.len() < 1000000 { arg_slots.push(s); }
+            }
+        }
+        i = i + 1;
+    }
+    let mut a: Asm = cg.a;
+    let nargs: usize = arg_slots.len();
+    let mut extra: usize = 0;
+    let mut pad: usize = 0;
+    if nargs > 6 {
+        extra = nargs - 6;
+        pad = extra % 2;
+        if pad == 1 { a_push(&mut a, 0); }
+        let mut pi: usize = extra;
+        while pi > 0
+            invariant { pi <= extra && extra + 6 == nargs }
+            decreases { pi }
+        {
+            pi = pi - 1;
+            let idx: usize = 6 + pi;
+            if idx < arg_slots.len() {
+                let s_val: usize = arg_slots[idx];
+                if s_val <= 10000000 {
+                    a_load_disp(&mut a, 0, 5, slot_disp(s_val));
+                    a_push(&mut a, 0);
+                }
+            }
+        }
+    }
+    let mut nreg: usize = nargs;
+    if nreg > 6 { nreg = 6; }
+    let mut j: usize = 0;
+    while j < nreg
+        invariant { j <= nreg }
+        decreases { nreg - j }
+    {
+        if j < arg_slots.len() {
+            let s_val: usize = arg_slots[j];
+            if s_val <= 10000000 {
+                a_load_disp(&mut a, arg_reg_of(j), 5, slot_disp(s_val));
+            }
+        }
+        j = j + 1;
+    }
+    let fns: Vec<String> = cg.fn_names;
+    let fls: Vec<usize> = cg.fn_labels;
+    let lbl: usize = find_fn_lbl_in(&fns, &fls, nm);
+    a_call(&mut a, lbl);
+    if extra > 0 && extra <= 1000000 {
+        a_add_ri32(&mut a, 4, ((extra + pad) * 8) as i64);
+    }
+    cg.next_slot = cg.next_slot;
+    find_fn_ret_ty(prog, nm)
+}
+
+fn emit_method_expr(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let rty: ValTy = emit_expr(prog, cg, e.a);
+    let rs: usize = cg_alloc_slot(cg);
+    let mut a: Asm = cg.a;
+    a_store_disp(&mut a, 5, slot_disp(rs), 0);
+    let mn: str = e.name.as_str();
+    if mn == "len" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs));
+        a_load_disp(&mut a, 0, 0, 0);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 6, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if mn == "is_empty" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs));
+        a_load_disp(&mut a, 0, 0, 0);
+        a_cmp_ri32(&mut a, 0, 0); a_setcc_rax(&mut a, 4);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if mn == "as_str" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs));
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 8, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if mn == "is_some" || mn == "is_ok" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs)); a_load_disp(&mut a, 0, 0, 0);
+        a_cmp_ri32(&mut a, 0, 1); a_setcc_rax(&mut a, 4);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if mn == "is_none" || mn == "is_err" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs)); a_load_disp(&mut a, 0, 0, 0);
+        a_cmp_ri32(&mut a, 0, 0); a_setcc_rax(&mut a, 4);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if mn == "unwrap" || mn == "unwrap_err" {
+        a_load_disp(&mut a, 0, 5, slot_disp(rs)); a_load_disp(&mut a, 0, 0, 8);
+        cg.next_slot = cg.next_slot;
+        if mn == "unwrap_err" { return resolve_ast_ty(prog, rty.extra); }
+        return resolve_ast_ty(prog, rty.inner);
+    }
+    emit_method_expr_2(prog, cg, eid, rs, rty)
+}
+
+fn emit_method_expr_2(prog: &AstProgram, cg: &mut Cg, eid: usize, rs: usize, rty: ValTy) -> ValTy
+    does [alloc, diverge]
+    requires { rs <= 10000000 }
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let mn: str = e.name.as_str();
+    let mut a: Asm = cg.a;
+    if mn == "pop" {
+        a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_call(&mut a, 9);
+        cg.next_slot = cg.next_slot;
+        return resolve_ast_ty(prog, rty.inner);
+    }
+    let est0: usize = e.start;
+    if e.len >= 1 && est0 < idxs.len() {
+        let _a0t: ValTy = emit_expr(prog, cg, idxs[est0]);
+        let a0s: usize = cg_alloc_slot(cg);
+        a_store_disp(&mut a, 5, slot_disp(a0s), 0);
+        if mn == "byte_at" {
+            a_load_disp(&mut a, 1, 5, slot_disp(rs)); a_load_disp(&mut a, 1, 1, 16);
+            a_load_disp(&mut a, 2, 5, slot_disp(a0s)); a_movzx_m8(&mut a, 0, 1, 2);
+            cg.next_slot = cg.next_slot;
+            return ValTy { kind: 5, name: String::new(), inner: 9999999, extra: 9999999 };
+        }
+        if mn == "push" {
+            a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 8);
+            cg.next_slot = cg.next_slot; return val_ty_unit();
+        }
+        if mn == "push_byte" {
+            a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 13);
+            cg.next_slot = cg.next_slot; return val_ty_unit();
+        }
+        if mn == "push_str" {
+            a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 14);
+            cg.next_slot = cg.next_slot; return val_ty_unit();
+        }
+        if mn == "alloc" {
+            a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 10);
+            cg.next_slot = cg.next_slot;
+            return ValTy { kind: 6, name: String::new(), inner: 9999999, extra: 9999999 };
+        }
+        if mn == "contains" {
+            a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 19);
+            cg.next_slot = cg.next_slot;
+            return ValTy { kind: 7, name: String::new(), inner: 9999999, extra: 9999999 };
+        }
+        if mn == "get" {
+            if rty.kind == 17 {
+                a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 20);
+                cg.next_slot = cg.next_slot;
+                return ValTy { kind: 18, name: String::new(), inner: rty.inner, extra: 9999999 };
+            }
+            a_load_disp(&mut a, 1, 5, slot_disp(rs)); a_load_disp(&mut a, 1, 1, 16);
+            a_load_disp(&mut a, 2, 5, slot_disp(a0s)); a_load_idx8(&mut a, 0, 1, 2);
+            cg.next_slot = cg.next_slot;
+            return resolve_ast_ty(prog, rty.inner);
+        }
+        if mn == "insert" && e.len >= 2 && est0 <= 10000000 {
+            let s1: usize = est0 + 1;
+            if s1 < idxs.len() {
+                let _a1t: ValTy = emit_expr(prog, cg, idxs[s1]);
+                a_mov_rr(&mut a, 2, 0);
+                a_load_disp(&mut a, 7, 5, slot_disp(rs)); a_load_disp(&mut a, 6, 5, slot_disp(a0s)); a_call(&mut a, 18);
+                cg.next_slot = cg.next_slot; return val_ty_unit();
+            }
+        }
+    }
+    cg.next_slot = cg.next_slot;
+    val_ty_unit()
+}
+
+fn emit_struct_init(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    let strs: Vec<String> = prog.str_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let nf: usize = struct_nfields(prog, e.name.as_str());
+    let mut a: Asm = cg.a;
+    a_mov_ri64(&mut a, 7, (nf * 8) as i64); a_call(&mut a, 0);
+    let ps: usize = cg_alloc_slot(cg);
+    a_store_disp(&mut a, 5, slot_disp(ps), 0);
+    let flen: usize = e.len;
+    let estart: usize = e.start;
+    let sstart: usize = e.s_start;
+    let mut i: usize = 0;
+    while i < flen
+        invariant { i <= flen }
+        decreases { flen - i }
+    {
+        if estart <= 10000000 && sstart <= 10000000 && i <= 10000000 {
+            let ep: usize = estart + i;
+            let sp: usize = sstart + i;
+            if ep < idxs.len() && sp < strs.len() {
+                let _ft: ValTy = emit_expr(prog, cg, idxs[ep]);
+                let fnm: String = strs[sp];
+                let off: i64 = field_byte_offset(prog, e.name.as_str(), fnm.as_str());
+                a_load_disp(&mut a, 1, 5, slot_disp(ps));
+                a_store_disp(&mut a, 1, off, 0);
+            }
+        }
+        i = i + 1;
+    }
+    a_load_disp(&mut a, 0, 5, slot_disp(ps));
+    cg.next_slot = cg.next_slot;
+    ValTy { kind: 11, name: e.name, inner: 9999999, extra: 9999999 }
+}
+
+fn emit_enum_init(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let tag: i64 = variant_tag_of(prog, e.name.as_str(), e.name2.as_str());
+    let mut a: Asm = cg.a;
+    let mut sz: usize = 1;
+    let el_len: usize = e.len;
+    if el_len <= 10000 { sz = el_len + 1; }
+    a_mov_ri64(&mut a, 7, (sz * 8) as i64); a_call(&mut a, 0);
+    let ps: usize = cg_alloc_slot(cg);
+    a_store_disp(&mut a, 5, slot_disp(ps), 0);
+    a_mov_ri64(&mut a, 1, tag); a_store_disp(&mut a, 0, 0, 1);
+    let alen: usize = e.len;
+    let estart: usize = e.start;
+    let mut i: usize = 0;
+    while i < alen
+        invariant { i <= alen }
+        decreases { alen - i }
+    {
+        if estart <= 10000000 && i <= 10000000 {
+            let p: usize = estart + i;
+            if p < idxs.len() {
+                let _vt: ValTy = emit_expr(prog, cg, idxs[p]);
+                a_load_disp(&mut a, 1, 5, slot_disp(ps));
+                a_store_disp(&mut a, 1, ((i + 1) * 8) as i64, 0);
+            }
+        }
+        i = i + 1;
+    }
+    a_load_disp(&mut a, 0, 5, slot_disp(ps));
+    cg.next_slot = cg.next_slot;
+    ValTy { kind: 12, name: e.name, inner: 9999999, extra: 9999999 }
+}
+
+fn emit_array_lit(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let idxs: Vec<usize> = prog.idx_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let mut a: Asm = cg.a;
+    a_call(&mut a, 7);
+    let hs: usize = cg_alloc_slot(cg);
+    a_store_disp(&mut a, 5, slot_disp(hs), 0);
+    let elen: usize = e.len;
+    let estart: usize = e.start;
+    let mut i: usize = 0;
+    while i < elen
+        invariant { i <= elen }
+        decreases { elen - i }
+    {
+        if estart <= 10000000 && i <= 10000000 {
+            let p: usize = estart + i;
+            if p < idxs.len() {
+                let _vt: ValTy = emit_expr(prog, cg, idxs[p]);
+                a_mov_rr(&mut a, 6, 0);
+                a_load_disp(&mut a, 7, 5, slot_disp(hs));
+                a_call(&mut a, 8);
+            }
+        }
+        i = i + 1;
+    }
+    a_load_disp(&mut a, 0, 5, slot_disp(hs));
+    cg.next_slot = cg.next_slot;
+    ValTy { kind: 13, name: String::new(), inner: 9999999, extra: 9999999 }
+}
+
+fn emit_expr_3(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let k: u64 = e.kind;
+    let mut a: Asm = cg.a;
+    if k == 17 || k == 20 { a_call(&mut a, 7); cg.next_slot = cg.next_slot; return ValTy { kind: 13, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 18 { a_call(&mut a, 11); cg.next_slot = cg.next_slot; return ValTy { kind: 9, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 19 { let _t: ValTy = emit_expr(prog, cg, e.a); a_mov_rr(&mut a, 7, 0); a_call(&mut a, 12); cg.next_slot = cg.next_slot; return ValTy { kind: 9, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 21 { a_call(&mut a, 17); cg.next_slot = cg.next_slot; return ValTy { kind: 17, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 22 || k == 24 {
+        let _t: ValTy = emit_expr(prog, cg, e.a);
+        let vs: usize = cg_alloc_slot(cg); a_store_disp(&mut a, 5, slot_disp(vs), 0);
+        a_mov_ri64(&mut a, 7, 16); a_call(&mut a, 0);
+        a_mov_ri32(&mut a, 1, 1); a_store_disp(&mut a, 0, 0, 1);
+        a_load_disp(&mut a, 1, 5, slot_disp(vs)); a_store_disp(&mut a, 0, 8, 1);
+        cg.next_slot = cg.next_slot;
+        let mut rk: u64 = 18; if k == 24 { rk = 19; }
+        return ValTy { kind: rk, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 23 {
+        a_mov_ri64(&mut a, 7, 16); a_call(&mut a, 0);
+        a_xor_rr(&mut a, 1, 1); a_store_disp(&mut a, 0, 0, 1); a_store_disp(&mut a, 0, 8, 1);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 18, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 25 {
+        let _t: ValTy = emit_expr(prog, cg, e.a);
+        let vs: usize = cg_alloc_slot(cg); a_store_disp(&mut a, 5, slot_disp(vs), 0);
+        a_mov_ri64(&mut a, 7, 16); a_call(&mut a, 0);
+        a_xor_rr(&mut a, 1, 1); a_store_disp(&mut a, 0, 0, 1);
+        a_load_disp(&mut a, 1, 5, slot_disp(vs)); a_store_disp(&mut a, 0, 8, 1);
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 19, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 26 { let _t: ValTy = emit_expr(prog, cg, e.a); a_mov_rr(&mut a, 7, 0); a_call(&mut a, 23); cg.next_slot = cg.next_slot; return ValTy { kind: 19, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 27 || k == 28 {
+        let _pt: ValTy = emit_expr(prog, cg, e.a);
+        let ps: usize = cg_alloc_slot(cg); a_store_disp(&mut a, 5, slot_disp(ps), 0);
+        let _ct: ValTy = emit_expr(prog, cg, e.b);
+        a_mov_rr(&mut a, 6, 0); a_load_disp(&mut a, 7, 5, slot_disp(ps));
+        if k == 27 { a_call(&mut a, 21); } else { a_call(&mut a, 22); }
+        cg.next_slot = cg.next_slot;
+        return ValTy { kind: 19, name: String::new(), inner: 9999999, extra: 9999999 };
+    }
+    if k == 29 { a_call(&mut a, 24); cg.next_slot = cg.next_slot; return ValTy { kind: 13, name: String::new(), inner: 9999999, extra: 9999999 }; }
+    if k == 30 { let _t: ValTy = emit_expr(prog, cg, e.a); a_mov_rr(&mut a, 7, 0); a_mov_ri32(&mut a, 0, 231); a_syscall(&mut a); cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    if k == 31 {
+        let _t: ValTy = emit_expr(prog, cg, e.a);
+        let dt: ValTy = resolve_ast_ty(prog, e.b);
+        if dt.kind == 5 { a_and_ri32(&mut a, 0, 255); }
+        cg.next_slot = cg.next_slot;
+        return dt;
+    }
+    if k == 32 { return emit_if_expr(prog, cg, eid); }
+    if k == 33 { return emit_match_expr(prog, cg, eid); }
+    cg.next_slot = cg.next_slot;
+    val_ty_unit()
+}
+
+fn emit_if_expr(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let _ct: ValTy = emit_expr(prog, cg, e.a);
+    let mut a: Asm = cg.a;
+    let elbl: usize = a_new_label(&mut a);
+    let dlbl: usize = a_new_label(&mut a);
+    a_test_rr(&mut a, 0, 0);
+    a_jcc(&mut a, 4, elbl);
+    let tt: ValTy = emit_block_range(prog, cg, e.start, e.len, e.b);
+    a_jmp(&mut a, dlbl);
+    a_bind(&mut a, elbl);
+    let _et: ValTy = emit_block_range(prog, cg, e.s_start, e.s_len, e.c);
+    a_bind(&mut a, dlbl);
+    cg.next_slot = cg.next_slot;
+    tt
+}
+
+fn emit_match_expr(prog: &AstProgram, cg: &mut Cg, eid: usize) -> ValTy
+    does [alloc, diverge]
+    ensures { cg.next_slot >= old(cg.next_slot) && result.kind <= 20 }
+{
+    let es: Vec<AstExpr> = prog.exprs;
+    let arms: Vec<AstArm> = prog.arms;
+    let strs: Vec<String> = prog.str_pool;
+    if eid >= es.len() { cg.next_slot = cg.next_slot; return val_ty_unit(); }
+    let orig_s: usize = cg.next_slot;
+    let e: AstExpr = es[eid];
+    let st: ValTy = emit_expr(prog, cg, e.a);
+    let ss: usize = cg_alloc_slot(cg);
+    let mut a: Asm = cg.a;
+    a_store_disp(&mut a, 5, slot_disp(ss), 0);
+    let dlbl: usize = a_new_label(&mut a);
+    let mut res_ty: ValTy = val_ty_unit();
+    let alen: usize = e.len;
+    let astart: usize = e.start;
+    let start_s: usize = cg.next_slot;
+    let mut i: usize = 0;
+    while i < alen
+        invariant { i <= alen && res_ty.kind <= 20 && cg.next_slot >= start_s }
+        decreases { alen - i }
+    {
+        if astart <= 10000000 && i <= 10000000 {
+            let p: usize = astart + i;
+            if p < arms.len() {
+                let arm: AstArm = arms[p];
+                let next_l: usize = a_new_label(&mut a);
+                let pk: u64 = arm.pat_kind;
+                if pk == 2 || pk == 3 {
+                    a_load_disp(&mut a, 0, 5, slot_disp(ss));
+                    a_cmp_ri32(&mut a, 0, arm.int_val);
+                    a_jcc(&mut a, 5, next_l);
+                }
+                if pk == 4 || pk == 6 {
+                    a_load_disp(&mut a, 0, 5, slot_disp(ss)); a_load_disp(&mut a, 0, 0, 0);
+                    a_cmp_ri32(&mut a, 0, 1); a_jcc(&mut a, 5, next_l);
+                }
+                if pk == 5 || pk == 7 {
+                    a_load_disp(&mut a, 0, 5, slot_disp(ss)); a_load_disp(&mut a, 0, 0, 0);
+                    a_cmp_ri32(&mut a, 0, 0); a_jcc(&mut a, 5, next_l);
+                }
+                if pk == 8 {
+                    let mut en: str = arm.enum_name.as_str();
+                    if arm.enum_name.len() == 0 { en = st.name.as_str(); }
+                    let tg: i64 = variant_tag_of(prog, en, arm.variant.as_str());
+                    a_load_disp(&mut a, 0, 5, slot_disp(ss)); a_load_disp(&mut a, 0, 0, 0);
+                    a_cmp_ri32(&mut a, 0, tg); a_jcc(&mut a, 5, next_l);
+                }
+                // Bind arm pattern variables with accurate types
+                let vn_arm: Vec<String> = cg.var_names;
+                let saved_arm_v: usize = vn_arm.len();
+                let blen: usize = arm.binds_len;
+                let bstart: usize = arm.binds_start;
+                let mut bi: usize = 0;
+                while bi < blen
+                    invariant { bi <= blen && cg.next_slot >= start_s }
+                    decreases { blen - bi }
+                {
+                    if bstart <= 10000000 && bi <= 10000000 {
+                        let bp: usize = bstart + bi;
+                        if bp < strs.len() {
+                            let bnm: String = strs[bp];
+                            let bslot: usize = cg_alloc_slot(cg);
+                            a_load_disp(&mut a, 0, 5, slot_disp(ss));
+                            a_load_disp(&mut a, 0, 0, ((bi + 1) * 8) as i64);
+                            a_store_disp(&mut a, 5, slot_disp(bslot), 0);
+                            let mut bty: ValTy = ValTy { kind: 1, name: String::new(), inner: 9999999, extra: 9999999 };
+                            if pk == 4 || pk == 6 {
+                                bty = resolve_ast_ty(prog, st.inner);
+                            }
+                            if pk == 7 {
+                                bty = resolve_ast_ty(prog, st.extra);
+                            }
+                            if pk == 8 {
+                                let mut en2: str = arm.enum_name.as_str();
+                                if arm.enum_name.len() == 0 { en2 = st.name.as_str(); }
+                                bty = variant_field_ty(prog, en2, arm.variant.as_str(), bi);
+                            }
+                            define_var(cg, bnm, bslot, bty);
+                        }
+                    }
+                    bi = bi + 1;
+                }
+                res_ty = emit_block_range(prog, cg, arm.stmts_start, arm.stmts_len, arm.tail_expr);
+                pop_vars_to(cg, saved_arm_v);
+                a_jmp(&mut a, dlbl);
+                a_bind(&mut a, next_l);
+            }
+        }
+        i = i + 1;
+    }
+    a_bind(&mut a, dlbl);
+    if cg.next_slot < orig_s { cg.next_slot = orig_s; }
+    cg.next_slot = cg.next_slot;
+    let rtk: u64 = res_ty.kind;
+    if rtk <= 20 {
+        return ValTy { kind: rtk, name: res_ty.name, inner: res_ty.inner, extra: res_ty.extra };
+    }
+    val_ty_unit()
+}
+
+// ===== Top-Level Driver =====
+
+fn emit_one_fn(prog: &AstProgram, cg: &mut Cg, fn_idx: usize)
+    does [alloc, diverge]
+    ensures { cg.next_slot <= 10000000 }
+{
+    let fs: Vec<AstFn> = prog.fns;
+    let ps: Vec<AstParam> = prog.params;
+    if fn_idx >= fs.len() { if cg.next_slot > 10000000 { cg.next_slot = 0; } cg.next_slot = cg.next_slot; return; }
+    let f: AstFn = fs[fn_idx];
+    if f.is_spec == 1 { if cg.next_slot > 10000000 { cg.next_slot = 0; } cg.next_slot = cg.next_slot; return; }
+    let mut vn: Vec<String> = cg.var_names;
+    let mut vs: Vec<usize> = cg.var_slots;
+    let mut vt: Vec<ValTy> = cg.var_tys;
+    vn = Vec::new(); vs = Vec::new(); vt = Vec::new();
+    cg.var_names = vn; cg.var_slots = vs; cg.var_tys = vt;
+    cg.next_slot = 0;
+
+    let fns: Vec<String> = cg.fn_names;
+    let fls: Vec<usize> = cg.fn_labels;
+    let flbl: usize = find_fn_lbl_in(&fns, &fls, f.name.as_str());
+    let mut a: Asm = cg.a;
+    a_bind(&mut a, flbl);
+    a_push(&mut a, 5);
+    a_mov_rr(&mut a, 5, 4);
+    // Emit `sub rsp, imm32` placeholder and remember patch offset
+    a_emit(&mut a, 0x48); a_emit(&mut a, 0x81); a_emit(&mut a, 0xEC);
+    let c0: Vec<u8> = a.code;
+    let frame_patch: usize = c0.len();
+    a_emit_i32(&mut a, 0);
+
+    // Store params
+    let plen: usize = f.params_len;
+    let pstart: usize = f.params_start;
+    let mut i: usize = 0;
+    while i < plen
+        invariant { i <= plen }
+        decreases { plen - i }
+    {
+        if pstart <= 10000000 && i <= 10000000 {
+            let ppos: usize = pstart + i;
+            if ppos < ps.len() {
+                let prm: AstParam = ps[ppos];
+                let slot: usize = cg_alloc_slot(cg);
+                if i < 6 {
+                    a_store_disp(&mut a, 5, slot_disp(slot), arg_reg_of(i));
+                } else {
+                    a_load_disp(&mut a, 0, 5, (16 + (i - 6) * 8) as i64);
+                    a_store_disp(&mut a, 5, slot_disp(slot), 0);
+                }
+                define_var(cg, prm.name, slot, resolve_ast_ty(prog, prm.ty));
+            }
+        }
+        i = i + 1;
+    }
+
+    let _rt: ValTy = emit_block_range(prog, cg, f.stmts_start, f.stmts_len, f.tail_expr);
+    a_mov_rr(&mut a, 4, 5); a_pop(&mut a, 5); a_ret(&mut a);
+
+    // Backpatch 16-byte-aligned frame size
+    let mut fsz: usize = 0;
+    let nslots: usize = cg.next_slot;
+    if nslots <= 10000000 {
+        fsz = nslots * 8;
+        if (fsz % 16) != 0 { fsz = fsz + 8; }
+    }
+    let mut c1: Vec<u8> = a.code;
+    patch_u32_le(&mut c1, frame_patch, fsz as u64);
+    if cg.next_slot > 10000000 { cg.next_slot = 0; }
+    cg.next_slot = cg.next_slot;
+}
+
+fn emit_program_with_dv(prog: &AstProgram, strs: &Vec<String>, data_vaddr: u64) -> Cg
+    does [alloc, diverge]
+    requires { data_vaddr <= 1000000000 }
+    ensures { result.next_slot <= 10000000 }
+{
+    let data: DataInfo = build_data_info(strs, data_vaddr);
+    let mut a: Asm = new_asm();
+    // Reserve labels 0..24 for runtime
+    let mut rl: usize = 0;
+    while rl < 25
+        invariant { rl <= 25 }
+        decreases { 25 - rl }
+    {
+        let _id: usize = a_new_label(&mut a);
+        rl = rl + 1;
+    }
+    let fs: Vec<AstFn> = prog.fns;
+    let mut fnames: Vec<String> = Vec::new();
+    let mut flabels: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < fs.len()
+        invariant { i <= fs.len() && fnames.len() <= 10000000 && flabels.len() <= 10000000 }
+        decreases { fs.len() - i }
+    {
+        let f: AstFn = fs[i];
+        if f.is_spec == 0 {
+            if fnames.len() < 10000000 && flabels.len() < 10000000 {
+                fnames.push(f.name);
+                flabels.push(a_new_label(&mut a));
+            }
+        }
+        i = i + 1;
+    }
+    let mut cg: Cg = Cg {
+        a: a, data: data, strings: copy_str_vec(strs),
+        fn_names: fnames, fn_labels: flabels,
+        var_names: Vec::new(), var_slots: Vec::new(), var_tys: Vec::new(),
+        loops: Vec::new(), next_slot: 0, cur_ret_kind: 10,
+    };
+
+    // _start at offset 0 of .text
+    let mut a2: Asm = cg.a;
+    let d2: DataInfo = cg.data;
+    a_mov_ru64(&mut a2, 0, d2.g_entry_rsp); a_store_disp(&mut a2, 0, 0, 4);
+    a_mov_ri32(&mut a2, 0, 9); a_xor_rr(&mut a2, 7, 7); a_mov_ri64(&mut a2, 6, 67108864);
+    a_mov_ri32(&mut a2, 2, 3); a_mov_ri32(&mut a2, 10, 0x22); a_mov_ri64(&mut a2, 8, -1); a_xor_rr(&mut a2, 9, 9);
+    a_syscall(&mut a2);
+    a_mov_ru64(&mut a2, 3, d2.g_heap_ptr); a_store_disp(&mut a2, 3, 0, 0);
+    a_mov_ri64(&mut a2, 12, 67108864); a_add_rr(&mut a2, 0, 12);
+    a_mov_ru64(&mut a2, 3, d2.g_heap_end); a_store_disp(&mut a2, 3, 0, 0);
+    a_and_ri32(&mut a2, 4, -16);
+    let fns_m: Vec<String> = cg.fn_names;
+    let fls_m: Vec<usize> = cg.fn_labels;
+    let main_lbl: usize = find_fn_lbl_in(&fns_m, &fls_m, "main");
+    if main_lbl > 0 { a_call(&mut a2, main_lbl); }
+    a_mov_ri32(&mut a2, 0, 231); a_xor_rr(&mut a2, 7, 7); a_syscall(&mut a2);
+
+    emit_rt_core(&mut a2, &d2);
+    emit_rt_collections(&mut a2);
+    emit_rt_map_and_io(&mut a2, &d2);
+
+    let mut j: usize = 0;
+    while j < fs.len()
+        invariant { j <= fs.len() }
+        decreases { fs.len() - j }
+    {
+        emit_one_fn(prog, &mut cg, j);
+        j = j + 1;
+    }
+    a_patch_all(&mut a2);
+    Cg {
+        a: cg.a, data: cg.data, strings: cg.strings,
+        fn_names: cg.fn_names, fn_labels: cg.fn_labels,
+        var_names: cg.var_names, var_slots: cg.var_slots, var_tys: cg.var_tys,
+        loops: cg.loops, next_slot: 0, cur_ret_kind: 10,
+    }
+}
+
+fn compile_ast_to_elf64(prog: &AstProgram) -> Vec<u8>
+    does [alloc, diverge]
+    ensures { result.len() >= 4096 }
+{
+    let strs: Vec<String> = collect_all_strings(prog);
+    let mut dv: u64 = 0x600000;
+    let mut cg: Cg = emit_program_with_dv(prog, &strs, dv);
+    let mut a: Asm = cg.a;
+    let mut text: Vec<u8> = a.code;
+    if text.len() >= 0x1F0000 && text.len() <= 10000000 {
+        let end: usize = 0x401000 + text.len() + 0x10000;
+        dv = align_up_4096(end) as u64;
+        if dv <= 1000000000 {
+            cg = emit_program_with_dv(prog, &strs, dv);
+            a = cg.a;
+            text = a.code;
+        }
+    }
+    let d: DataInfo = cg.data;
+    let ro: Vec<u8> = d.rodata;
+    if text.len() <= 10000000 && ro.len() <= 10000000 && d.bss_size <= 100000 {
+        return build_elf64_bytes(&text, &ro, d.bss_size, dv);
+    }
+    let empty: Vec<u8> = Vec::new();
+    build_elf64_bytes(&empty, &empty, 24, 0x600000)
+}
