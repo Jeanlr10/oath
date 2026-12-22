@@ -13,6 +13,11 @@ pub enum Value {
         name: String,
         fields: BTreeMap<String, Value>,
     },
+    Enum {
+        enum_name: String,
+        variant: String,
+        fields: Vec<Value>,
+    },
 }
 
 impl fmt::Display for Value {
@@ -42,12 +47,32 @@ impl fmt::Display for Value {
                 }
                 write!(f, " }}")
             }
+            Value::Enum {
+                enum_name,
+                variant,
+                fields,
+            } => {
+                if fields.is_empty() {
+                    write!(f, "{}::{}", enum_name, variant)
+                } else {
+                    write!(f, "{}::{}(", enum_name, variant)?;
+                    for (i, v) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{}", v)?;
+                    }
+                    write!(f, ")")
+                }
+            }
         }
     }
 }
 
 enum EvalFlow {
     Return(Value),
+    Break,
+    Continue,
     Err(String),
 }
 
@@ -141,6 +166,8 @@ impl<'a> Interpreter<'a> {
         let result = match self.eval_block(&f.body, &mut env) {
             Ok(v) => Ok(v),
             Err(EvalFlow::Return(v)) => Ok(v),
+            Err(EvalFlow::Break) => Err("`break` outside of loop".to_string()),
+            Err(EvalFlow::Continue) => Err("`continue` outside of loop".to_string()),
             Err(EvalFlow::Err(e)) => Err(e),
         };
 
@@ -254,10 +281,17 @@ impl<'a> Interpreter<'a> {
                     if !expect_bool(&c, "while condition")? {
                         break;
                     }
-                    self.eval_block(body, env)?;
+                    match self.eval_block(body, env) {
+                        Ok(_) => {}
+                        Err(EvalFlow::Break) => break,
+                        Err(EvalFlow::Continue) => continue,
+                        Err(other) => return Err(other),
+                    }
                 }
                 Ok(())
             }
+            Stmt::Break(_) => Err(EvalFlow::Break),
+            Stmt::Continue(_) => Err(EvalFlow::Continue),
             Stmt::Assert { expr, .. } => {
                 let v = self.eval_expr(expr, env)?;
                 if !expect_bool(&v, "assert")? {
@@ -544,6 +578,68 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                if method == "push_byte" && args.len() == 1 {
+                    let val = self.eval_expr(&args[0], env)?;
+                    let b = expect_int(&val, "`push_byte`")?;
+                    let vname = match &receiver.kind {
+                        ExprKind::Var(v) => v.clone(),
+                        _ => {
+                            return Err(EvalFlow::Err(
+                                "`push_byte` receiver must be a variable".to_string(),
+                            ));
+                        }
+                    };
+                    let slot = env
+                        .get_mut(&vname)
+                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+                    match slot {
+                        Value::Str(s) => {
+                            s.push((b as u8) as char);
+                            return Ok(Value::Unit);
+                        }
+                        other => {
+                            return Err(EvalFlow::Err(format!(
+                                "value `{}` has no method `push_byte`",
+                                other
+                            )));
+                        }
+                    }
+                }
+                if method == "push_str" && args.len() == 1 {
+                    let val = self.eval_expr(&args[0], env)?;
+                    let add = match val {
+                        Value::Str(s) => s,
+                        other => {
+                            return Err(EvalFlow::Err(format!(
+                                "expected `str` in `push_str`, found `{}`",
+                                other
+                            )));
+                        }
+                    };
+                    let vname = match &receiver.kind {
+                        ExprKind::Var(v) => v.clone(),
+                        _ => {
+                            return Err(EvalFlow::Err(
+                                "`push_str` receiver must be a variable".to_string(),
+                            ));
+                        }
+                    };
+                    let slot = env
+                        .get_mut(&vname)
+                        .ok_or_else(|| EvalFlow::Err(format!("undefined variable `{}`", vname)))?;
+                    match slot {
+                        Value::Str(s) => {
+                            s.push_str(&add);
+                            return Ok(Value::Unit);
+                        }
+                        other => {
+                            return Err(EvalFlow::Err(format!(
+                                "value `{}` has no method `push_str`",
+                                other
+                            )));
+                        }
+                    }
+                }
                 let recv = self.eval_expr(receiver, env)?;
                 if method == "len" && args.is_empty() {
                     match recv {
@@ -560,6 +656,34 @@ impl<'a> Interpreter<'a> {
                         Value::Str(s) => Ok(Value::Bool(s.is_empty())),
                         other => Err(EvalFlow::Err(format!(
                             "value `{}` has no method `is_empty`",
+                            other
+                        ))),
+                    }
+                } else if method == "as_str" && args.is_empty() {
+                    match recv {
+                        Value::Str(s) => Ok(Value::Str(s)),
+                        other => Err(EvalFlow::Err(format!(
+                            "value `{}` has no method `as_str`",
+                            other
+                        ))),
+                    }
+                } else if method == "byte_at" && args.len() == 1 {
+                    let idx_val = self.eval_expr(&args[0], env)?;
+                    let idx = expect_int(&idx_val, "`byte_at` index")?;
+                    match recv {
+                        Value::Str(s) => {
+                            let bytes = s.as_bytes();
+                            if idx < 0 || (idx as usize) >= bytes.len() {
+                                return Err(EvalFlow::Err(format!(
+                                    "byte index out of bounds: {} for length {}",
+                                    idx,
+                                    bytes.len()
+                                )));
+                            }
+                            Ok(Value::Int(bytes[idx as usize] as i128))
+                        }
+                        other => Err(EvalFlow::Err(format!(
+                            "value `{}` has no method `byte_at`",
                             other
                         ))),
                     }
@@ -622,6 +746,80 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Array(vals))
             }
             ExprKind::VecNew => Ok(Value::Array(Vec::new())),
+            ExprKind::StringNew => Ok(Value::Str(String::new())),
+            ExprKind::StringFrom(inner) => match self.eval_expr(inner, env)? {
+                Value::Str(s) => Ok(Value::Str(s)),
+                other => Err(EvalFlow::Err(format!(
+                    "expected `str` in `String::from`, found `{}`",
+                    other
+                ))),
+            },
+            ExprKind::Cast { expr: inner, .. } => {
+                let v = self.eval_expr(inner, env)?;
+                match v {
+                    Value::Int(n) => Ok(Value::Int(n)),
+                    Value::Bool(b) => Ok(Value::Int(if b { 1 } else { 0 })),
+                    other => Err(EvalFlow::Err(format!("cannot cast `{}`", other))),
+                }
+            }
+            ExprKind::EnumInit {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let mut fields = Vec::with_capacity(args.len());
+                for a in args {
+                    fields.push(self.eval_expr(a, env)?);
+                }
+                Ok(Value::Enum {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    fields,
+                })
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let val = self.eval_expr(scrutinee, env)?;
+                for arm in arms {
+                    match &arm.pattern {
+                        Pattern::Wildcard => {
+                            return self.eval_expr(&arm.body, env);
+                        }
+                        Pattern::BoolLit(b) => {
+                            if matches!(val, Value::Bool(vb) if vb == *b) {
+                                return self.eval_expr(&arm.body, env);
+                            }
+                        }
+                        Pattern::IntLit(n) => {
+                            if matches!(val, Value::Int(vi) if vi == *n) {
+                                return self.eval_expr(&arm.body, env);
+                            }
+                        }
+                        Pattern::EnumVariant {
+                            enum_name,
+                            variant,
+                            bindings,
+                        } => {
+                            if let Value::Enum {
+                                enum_name: ven,
+                                variant: vv,
+                                fields,
+                            } = &val
+                            {
+                                if ven == enum_name && vv == variant {
+                                    env.push_scope();
+                                    for (bname, fv) in bindings.iter().zip(fields.iter()) {
+                                        env.define(bname.clone(), fv.clone());
+                                    }
+                                    let res = self.eval_expr(&arm.body, env);
+                                    env.pop_scope();
+                                    return res;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(EvalFlow::Err(format!("non-exhaustive match on `{}`", val)))
+            }
             ExprKind::Block(b) => self.eval_block(b, env),
         }
     }

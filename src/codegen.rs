@@ -47,6 +47,11 @@ impl RustEmitter {
             self.out.push('\n');
         }
 
+        for e in &prog.enums {
+            self.emit_enum(e);
+            self.out.push('\n');
+        }
+
         for (i, f) in prog.functions.iter().enumerate() {
             if i > 0 {
                 self.out.push('\n');
@@ -65,6 +70,23 @@ impl RustEmitter {
         for field in &s.fields {
             self.write_indent();
             let _ = writeln!(self.out, "{}: {},", field.name, emit_type(&field.ty));
+        }
+        self.indent -= 1;
+        self.out.push_str("}\n");
+    }
+
+    fn emit_enum(&mut self, e: &EnumDef) {
+        self.out.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
+        let _ = writeln!(self.out, "enum {} {{", e.name);
+        self.indent += 1;
+        for v in &e.variants {
+            self.write_indent();
+            if v.fields.is_empty() {
+                let _ = writeln!(self.out, "{},", v.name);
+            } else {
+                let tys: Vec<String> = v.fields.iter().map(emit_type).collect();
+                let _ = writeln!(self.out, "{}({}),", v.name, tys.join(", "));
+            }
         }
         self.indent -= 1;
         self.out.push_str("}\n");
@@ -237,6 +259,14 @@ impl RustEmitter {
                     self.out.push_str("return;\n");
                 }
             }
+            Stmt::Break(_) => {
+                self.write_indent();
+                self.out.push_str("break;\n");
+            }
+            Stmt::Continue(_) => {
+                self.write_indent();
+                self.out.push_str("continue;\n");
+            }
             Stmt::Expr { expr, .. } => {
                 self.write_indent();
                 self.emit_expr(expr);
@@ -402,6 +432,18 @@ impl RustEmitter {
                         .push_str(".pop().expect(\"statically proved non-empty by oathc\")");
                     return;
                 }
+                if method == "byte_at" && args.len() == 1 {
+                    self.out.push_str(".as_bytes()[");
+                    self.emit_index_expr(&args[0]);
+                    self.out.push(']');
+                    return;
+                }
+                if method == "push_byte" && args.len() == 1 {
+                    self.out.push_str(".push((");
+                    self.emit_expr(&args[0]);
+                    self.out.push_str(") as char)");
+                    return;
+                }
                 let _ = write!(self.out, ".{}(", method);
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
@@ -443,6 +485,68 @@ impl RustEmitter {
                 self.out.push(']');
             }
             ExprKind::VecNew => self.out.push_str("Vec::new()"),
+            ExprKind::StringNew => self.out.push_str("String::new()"),
+            ExprKind::StringFrom(inner) => {
+                self.out.push_str("String::from(");
+                self.emit_expr(inner);
+                self.out.push(')');
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                self.out.push('(');
+                self.emit_expr(inner);
+                let _ = write!(self.out, ") as {}", emit_type(ty));
+            }
+            ExprKind::EnumInit {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let _ = write!(self.out, "{}::{}", enum_name, variant);
+                if !args.is_empty() {
+                    self.out.push('(');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.emit_expr(a);
+                    }
+                    self.out.push(')');
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.emit_expr(scrutinee);
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for arm in arms {
+                    self.write_indent();
+                    match &arm.pattern {
+                        Pattern::Wildcard => self.out.push('_'),
+                        Pattern::IntLit(n) => {
+                            let _ = write!(self.out, "{}", n);
+                        }
+                        Pattern::BoolLit(b) => {
+                            let _ = write!(self.out, "{}", b);
+                        }
+                        Pattern::EnumVariant {
+                            enum_name,
+                            variant,
+                            bindings,
+                        } => {
+                            let _ = write!(self.out, "{}::{}", enum_name, variant);
+                            if !bindings.is_empty() {
+                                let _ = write!(self.out, "({})", bindings.join(", "));
+                            }
+                        }
+                    }
+                    self.out.push_str(" => ");
+                    self.emit_expr(&arm.body);
+                    self.out.push_str(",\n");
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push('}');
+            }
             ExprKind::Block(b) => self.emit_block(b),
         }
     }
@@ -473,12 +577,14 @@ fn emit_type(ty: &Type) -> String {
         Type::I64 => "i64".to_string(),
         Type::Usize => "usize".to_string(),
         Type::Str => "&'static str".to_string(),
+        Type::String => "String".to_string(),
         Type::Ref(t) => format!("&{}", emit_type(t)),
         Type::MutRef(t) => format!("&mut {}", emit_type(t)),
         Type::Slice(t) => format!("&[{}]", emit_type(t)),
         Type::Array(t, n) => format!("[{}; {}]", emit_type(t), n),
         Type::Vec(t) => format!("Vec<{}>", emit_type(t)),
         Type::Struct(s) => s.clone(),
+        Type::Enum(e) => e.clone(),
     }
 }
 

@@ -1,0 +1,27 @@
+// Multi-file Oath program demonstrating `mod math;`
+
+mod math;
+
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+fn make_clamped_point(x: u64, y: u64) -> Point
+    requires { x <= 1000 && y <= 1000 }
+    ensures { result.x <= 100 && result.y <= 100 }
+{
+    Point {
+        x: clamp_u64(x, 0, 100),
+        y: clamp_u64(y, 0, 100),
+    }
+}
+
+fn main()
+    does [io::stdout]
+{
+    let p: Point = make_clamped_point(250, 42);
+    let sum: u64 = add_bounded(p.x, p.y);
+    println("Clamped point sum =");
+    println(sum);
+}

@@ -3,8 +3,24 @@ use std::fmt;
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub mods: Vec<(String, Span)>,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub functions: Vec<FnDef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<Type>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -90,12 +106,14 @@ pub enum Type {
     I64,
     Usize,
     Str,
+    String,
     Ref(Box<Type>),
     MutRef(Box<Type>),
     Slice(Box<Type>),
     Array(Box<Type>, usize),
     Vec(Box<Type>),
     Struct(String),
+    Enum(String),
 }
 
 impl Type {
@@ -133,8 +151,7 @@ impl Type {
             | Type::Slice(_) => true,
             Type::MutRef(_) => false,
             Type::Array(inner, _) => inner.is_copy(),
-            Type::Vec(_) => false,
-            Type::Struct(_) => false,
+            Type::Vec(_) | Type::String | Type::Enum(_) | Type::Struct(_) => false,
         }
     }
 
@@ -158,12 +175,14 @@ impl fmt::Display for Type {
             Type::I64 => write!(f, "i64"),
             Type::Usize => write!(f, "usize"),
             Type::Str => write!(f, "str"),
+            Type::String => write!(f, "String"),
             Type::Ref(t) => write!(f, "&{}", t),
             Type::MutRef(t) => write!(f, "&mut {}", t),
             Type::Slice(t) => write!(f, "&[{}]", t),
             Type::Array(t, n) => write!(f, "[{}; {}]", t, n),
             Type::Vec(t) => write!(f, "Vec<{}>", t),
             Type::Struct(s) => write!(f, "{}", s),
+            Type::Enum(e) => write!(f, "{}", e),
         }
     }
 }
@@ -204,6 +223,8 @@ pub enum Stmt {
         value: Option<Expr>,
         span: Span,
     },
+    Break(Span),
+    Continue(Span),
     Expr {
         expr: Expr,
         span: Span,
@@ -295,7 +316,41 @@ pub enum ExprKind {
     },
     ArrayLit(Vec<Expr>),
     VecNew,
+    StringNew,
+    StringFrom(Box<Expr>),
+    Cast {
+        expr: Box<Expr>,
+        ty: Type,
+    },
+    EnumInit {
+        enum_name: String,
+        variant: String,
+        args: Vec<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     Block(Block),
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    IntLit(i128),
+    BoolLit(bool),
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        bindings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

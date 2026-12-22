@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub structs: HashMap<String, StructDef>,
+    pub enums: HashMap<String, EnumDef>,
     pub fn_sigs: HashMap<String, FnSig>,
     pub fn_effects: HashMap<String, BTreeSet<Effect>>,
     pub recursive_fns: HashSet<String>,
@@ -39,7 +40,7 @@ enum ExprContext {
 pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let mut diags = Vec::new();
 
-    // 1. Collect structs
+    // 1. Collect structs and enums
     let mut structs = HashMap::new();
     for s in &prog.structs {
         if structs.contains_key(&s.name) {
@@ -50,6 +51,19 @@ pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> 
             ));
         } else {
             structs.insert(s.name.clone(), s.clone());
+        }
+    }
+
+    let mut enums = HashMap::new();
+    for e in &prog.enums {
+        if enums.contains_key(&e.name) || structs.contains_key(&e.name) {
+            diags.push(Diagnostic::new(
+                DiagKind::TypeError,
+                e.span,
+                format!("duplicate type `{}`", e.name),
+            ));
+        } else {
+            enums.insert(e.name.clone(), e.clone());
         }
     }
 
@@ -98,14 +112,21 @@ pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> 
 
     let mut checker = Checker {
         structs: &structs,
+        enums: &enums,
         fn_sigs: &fn_sigs,
         recursive_fns: &recursive_fns,
+        loop_depth: 0,
         diags: &mut diags,
     };
 
     // Check struct field types and invariants
     for s in &prog.structs {
         checker.check_struct(s);
+    }
+
+    // Check enum variant field types
+    for e in &prog.enums {
+        checker.check_enum(e);
     }
 
     // Check each function
@@ -116,6 +137,7 @@ pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> 
     if diags.is_empty() {
         Ok(CheckedProgram {
             structs,
+            enums,
             fn_sigs,
             fn_effects,
             recursive_fns,
@@ -146,6 +168,7 @@ fn collect_callees_block(block: &Block, out: &mut HashSet<String>) {
                 }
             }
             Stmt::Expr { expr, .. } => collect_callees_expr(expr, out),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &block.tail {
@@ -155,7 +178,10 @@ fn collect_callees_block(block: &Block, out: &mut HashSet<String>) {
 
 fn collect_callees_expr(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
-        ExprKind::Unary { expr, .. } | ExprKind::Old(expr) => collect_callees_expr(expr, out),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Old(expr)
+        | ExprKind::StringFrom(expr)
+        | ExprKind::Cast { expr, .. } => collect_callees_expr(expr, out),
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_callees_expr(lhs, out);
             collect_callees_expr(rhs, out);
@@ -198,6 +224,17 @@ fn collect_callees_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_callees_expr(e, out);
             }
         }
+        ExprKind::EnumInit { args, .. } => {
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_callees_expr(scrutinee, out);
+            for arm in arms {
+                collect_callees_expr(&arm.body, out);
+            }
+        }
         ExprKind::Block(b) => collect_callees_block(b, out),
         _ => {}
     }
@@ -230,8 +267,10 @@ fn find_recursive_fns(graph: &HashMap<String, HashSet<String>>) -> HashSet<Strin
 
 struct Checker<'a> {
     structs: &'a HashMap<String, StructDef>,
+    enums: &'a HashMap<String, EnumDef>,
     fn_sigs: &'a HashMap<String, FnSig>,
     recursive_fns: &'a HashSet<String>,
+    loop_depth: usize,
     diags: &'a mut Vec<Diagnostic>,
 }
 
@@ -247,10 +286,35 @@ impl<'a> Checker<'a> {
                     ));
                 }
             }
+            Type::Enum(name) => {
+                if !self.enums.contains_key(name) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        span,
+                        format!("unknown enum `{}`", name),
+                    ));
+                }
+            }
             Type::Ref(t) | Type::MutRef(t) | Type::Slice(t) | Type::Array(t, _) | Type::Vec(t) => {
                 self.validate_type(t, span);
             }
             _ => {}
+        }
+    }
+
+    fn check_enum(&mut self, e: &EnumDef) {
+        let mut seen = HashSet::new();
+        for v in &e.variants {
+            if !seen.insert(v.name.clone()) {
+                self.diags.push(Diagnostic::new(
+                    DiagKind::TypeError,
+                    v.span,
+                    format!("duplicate variant `{}` in enum `{}`", v.name, e.name),
+                ));
+            }
+            for ft in &v.fields {
+                self.validate_type(ft, v.span);
+            }
         }
     }
 
@@ -678,7 +742,27 @@ impl<'a> Checker<'a> {
                     effects.insert(Effect::Diverge);
                 }
                 let _ = span;
+                self.loop_depth += 1;
                 self.check_block(body, env, Some(&Type::Unit), ret_ty, effects);
+                self.loop_depth -= 1;
+            }
+            Stmt::Break(sp) => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        *sp,
+                        "`break` cannot be used outside of a loop",
+                    ));
+                }
+            }
+            Stmt::Continue(sp) => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        *sp,
+                        "`continue` cannot be used outside of a loop",
+                    ));
+                }
             }
             Stmt::Assert { expr, .. } => {
                 let mut spec_effs = BTreeSet::new();
@@ -1168,7 +1252,7 @@ impl<'a> Checker<'a> {
                 };
                 if method == "len" && args.is_empty() {
                     match rty.strip_ref() {
-                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) => Type::Usize,
+                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) | Type::Str | Type::String => Type::Usize,
                         other => {
                             self.diags.push(Diagnostic::new(
                                 DiagKind::TypeError,
@@ -1180,7 +1264,7 @@ impl<'a> Checker<'a> {
                     }
                 } else if method == "is_empty" && args.is_empty() {
                     match rty.strip_ref() {
-                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) => Type::Bool,
+                        Type::Array(_, _) | Type::Slice(_) | Type::Vec(_) | Type::Str | Type::String => Type::Bool,
                         other => {
                             self.diags.push(Diagnostic::new(
                                 DiagKind::TypeError,
@@ -1190,6 +1274,128 @@ impl<'a> Checker<'a> {
                             Type::Bool
                         }
                     }
+                } else if method == "byte_at" && args.len() == 1 {
+                    match rty.strip_ref() {
+                        Type::Str | Type::String => {}
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `byte_at`", other),
+                            ));
+                        }
+                    }
+                    let idx_ty = self.check_expr(&args[0], env, Some(&Type::Usize), ctx, ret_ty, effects);
+                    if !idx_ty.is_int() {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!("`byte_at` index must be an integer, found `{}`", idx_ty),
+                        ));
+                    }
+                    Type::U8
+                } else if method == "as_str" && args.is_empty() {
+                    match rty.strip_ref() {
+                        Type::String | Type::Str => Type::Str,
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!("type `{}` has no method `as_str`", other),
+                            ));
+                            Type::Str
+                        }
+                    }
+                } else if method == "push_byte" && args.len() == 1 {
+                    if ctx != ExprContext::Body {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            "cannot call `push_byte` inside a specification clause",
+                        ));
+                        return Type::Unit;
+                    }
+                    if !matches!(rty.strip_ref(), Type::String) {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            format!("type `{}` has no method `push_byte`", rty.strip_ref()),
+                        ));
+                        return Type::Unit;
+                    }
+                    if let Some(ref v) = recv_var {
+                        if let Some(info) = env.get_mut(v) {
+                            if !info.mutable {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::BorrowError,
+                                    receiver.span,
+                                    format!("cannot call `push_byte` on immutable variable `{}`", v),
+                                ));
+                            }
+                            info.was_mutated = true;
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::BorrowError,
+                            receiver.span,
+                            "`push_byte` must be called on a mutable variable",
+                        ));
+                    }
+                    let val_ty = self.check_expr(&args[0], env, Some(&Type::U8), ctx, ret_ty, effects);
+                    if val_ty != Type::U8 {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!("argument to `push_byte`: expected `u8`, found `{}`", val_ty),
+                        ));
+                    }
+                    effects.insert(Effect::Alloc);
+                    Type::Unit
+                } else if method == "push_str" && args.len() == 1 {
+                    if ctx != ExprContext::Body {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            "cannot call `push_str` inside a specification clause",
+                        ));
+                        return Type::Unit;
+                    }
+                    if !matches!(rty.strip_ref(), Type::String) {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            expr.span,
+                            format!("type `{}` has no method `push_str`", rty.strip_ref()),
+                        ));
+                        return Type::Unit;
+                    }
+                    if let Some(ref v) = recv_var {
+                        if let Some(info) = env.get_mut(v) {
+                            if !info.mutable {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::BorrowError,
+                                    receiver.span,
+                                    format!("cannot call `push_str` on immutable variable `{}`", v),
+                                ));
+                            }
+                            info.was_mutated = true;
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::BorrowError,
+                            receiver.span,
+                            "`push_str` must be called on a mutable variable",
+                        ));
+                    }
+                    let val_ty = self.check_expr(&args[0], env, Some(&Type::Str), ctx, ret_ty, effects);
+                    if !matches!(val_ty.strip_ref(), Type::Str) {
+                        self.diags.push(Diagnostic::new(
+                            DiagKind::TypeError,
+                            args[0].span,
+                            format!("argument to `push_str`: expected `str`, found `{}`", val_ty),
+                        ));
+                    }
+                    effects.insert(Effect::Alloc);
+                    Type::Unit
                 } else if method == "push" && args.len() == 1 {
                     if ctx != ExprContext::Body {
                         self.diags.push(Diagnostic::new(
@@ -1420,6 +1626,279 @@ impl<'a> Checker<'a> {
                     ));
                     Type::Vec(Box::new(Type::Unit))
                 }
+            }
+            ExprKind::StringNew => Type::String,
+            ExprKind::StringFrom(inner) => {
+                let it = self.check_expr(inner, env, Some(&Type::Str), ctx, ret_ty, effects);
+                if !matches!(it.strip_ref(), Type::Str) {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        inner.span,
+                        format!("`String::from` expects `str`, found `{}`", it),
+                    ));
+                }
+                effects.insert(Effect::Alloc);
+                Type::String
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                self.validate_type(ty, expr.span);
+                let src_ty = self.check_expr(inner, env, None, ctx, ret_ty, effects);
+                let src_ok = src_ty.is_int() || src_ty == Type::Bool;
+                if !src_ok || !ty.is_int() {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        format!("invalid cast `{}` as `{}`", src_ty, ty),
+                    ));
+                }
+                ty.clone()
+            }
+            ExprKind::EnumInit {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let Some(edef) = self.enums.get(enum_name).cloned() else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        format!("unknown enum `{}`", enum_name),
+                    ));
+                    return Type::Unit;
+                };
+                let Some(vdef) = edef.variants.iter().find(|v| &v.name == variant) else {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        format!("enum `{}` has no variant `{}`", enum_name, variant),
+                    ));
+                    return Type::Enum(enum_name.clone());
+                };
+                if args.len() != vdef.fields.len() {
+                    self.diags.push(Diagnostic::new(
+                        DiagKind::TypeError,
+                        expr.span,
+                        format!(
+                            "variant `{}::{}` expects {} argument(s), got {}",
+                            enum_name,
+                            variant,
+                            vdef.fields.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let exp_f = vdef.fields.get(i);
+                    let aty = self.check_expr(arg, env, exp_f, ctx, ret_ty, effects);
+                    if let Some(exp) = exp_f {
+                        if &aty != exp {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                arg.span,
+                                format!(
+                                    "argument {} to `{}::{}`: expected `{}`, found `{}`",
+                                    i + 1,
+                                    enum_name,
+                                    variant,
+                                    exp,
+                                    aty
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Type::Enum(enum_name.clone())
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let raw_sty = if let ExprKind::Var(v) = &scrutinee.kind {
+                    if let Some(info) = env.get(v) {
+                        if ctx == ExprContext::Body && info.moved {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::BorrowError,
+                                scrutinee.span,
+                                format!("use of moved value `{}`", v),
+                            ));
+                        }
+                        info.ty.clone()
+                    } else {
+                        self.check_expr(scrutinee, env, None, ctx, ret_ty, effects)
+                    }
+                } else {
+                    self.check_expr(scrutinee, env, None, ctx, ret_ty, effects)
+                };
+                let sty = raw_sty.strip_ref().clone();
+
+                let mut arm_ty: Option<Type> = None;
+                let mut has_wildcard = false;
+                let mut covered_variants: HashSet<String> = HashSet::new();
+                let mut covered_bools: HashSet<bool> = HashSet::new();
+
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    match &arm.pattern {
+                        Pattern::Wildcard => {
+                            has_wildcard = true;
+                        }
+                        Pattern::BoolLit(b) => {
+                            if sty != Type::Bool {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("bool pattern does not match `{}`", sty),
+                                ));
+                            }
+                            covered_bools.insert(*b);
+                        }
+                        Pattern::IntLit(_) => {
+                            if !sty.is_int() {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    arm.span,
+                                    format!("integer pattern does not match `{}`", sty),
+                                ));
+                            }
+                        }
+                        Pattern::EnumVariant {
+                            enum_name,
+                            variant,
+                            bindings,
+                        } => {
+                            match &sty {
+                                Type::Enum(ename) if ename == enum_name => {
+                                    if let Some(edef) = self.enums.get(ename) {
+                                        if let Some(vdef) =
+                                            edef.variants.iter().find(|v| &v.name == variant)
+                                        {
+                                            if bindings.len() != vdef.fields.len() {
+                                                self.diags.push(Diagnostic::new(
+                                                    DiagKind::TypeError,
+                                                    arm.span,
+                                                    format!(
+                                                        "pattern `{}::{}` expects {} binding(s), got {}",
+                                                        enum_name,
+                                                        variant,
+                                                        vdef.fields.len(),
+                                                        bindings.len()
+                                                    ),
+                                                ));
+                                            }
+                                            for (bname, fty) in
+                                                bindings.iter().zip(vdef.fields.iter())
+                                            {
+                                                arm_env.insert(
+                                                    bname.clone(),
+                                                    VarInfo {
+                                                        ty: fty.clone(),
+                                                        mutable: false,
+                                                        moved: false,
+                                                        is_mut_param: false,
+                                                        was_mutated: false,
+                                                    },
+                                                );
+                                            }
+                                            covered_variants.insert(variant.clone());
+                                        } else {
+                                            self.diags.push(Diagnostic::new(
+                                                DiagKind::TypeError,
+                                                arm.span,
+                                                format!(
+                                                    "enum `{}` has no variant `{}`",
+                                                    ename, variant
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagKind::TypeError,
+                                        arm.span,
+                                        format!(
+                                            "pattern `{}::{}` does not match `{}`",
+                                            enum_name, variant, sty
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    let body_ty = self.check_expr(
+                        &arm.body,
+                        &mut arm_env,
+                        expected,
+                        ctx,
+                        ret_ty,
+                        effects,
+                    );
+                    for (k, info) in env.iter_mut() {
+                        if let Some(ai) = arm_env.get(k) {
+                            info.was_mutated = info.was_mutated || ai.was_mutated;
+                        }
+                    }
+                    if let Some(ref first) = arm_ty {
+                        if &body_ty != first {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                arm.span,
+                                format!(
+                                    "`match` arm type mismatch: expected `{}`, found `{}`",
+                                    first, body_ty
+                                ),
+                            ));
+                        }
+                    } else {
+                        arm_ty = Some(body_ty);
+                    }
+                }
+
+                // Exhaustiveness check
+                if !has_wildcard {
+                    match &sty {
+                        Type::Enum(ename) => {
+                            if let Some(edef) = self.enums.get(ename) {
+                                let missing: Vec<&str> = edef
+                                    .variants
+                                    .iter()
+                                    .filter(|v| !covered_variants.contains(&v.name))
+                                    .map(|v| v.name.as_str())
+                                    .collect();
+                                if !missing.is_empty() {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagKind::TypeError,
+                                        expr.span,
+                                        format!(
+                                            "non-exhaustive `match` on `{}`: missing variant(s): {}",
+                                            ename,
+                                            missing.join(", ")
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Type::Bool => {
+                            if !covered_bools.contains(&true) || !covered_bools.contains(&false) {
+                                self.diags.push(Diagnostic::new(
+                                    DiagKind::TypeError,
+                                    expr.span,
+                                    "non-exhaustive `match` on `bool` (must cover `true` and `false` or `_`)",
+                                ));
+                            }
+                        }
+                        _ => {
+                            self.diags.push(Diagnostic::new(
+                                DiagKind::TypeError,
+                                expr.span,
+                                format!(
+                                    "non-exhaustive `match` on `{}` (add a wildcard `_` arm)",
+                                    sty
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                arm_ty.unwrap_or(Type::Unit)
             }
             ExprKind::Block(b) => self.check_block(b, env, expected, ret_ty, effects),
         }

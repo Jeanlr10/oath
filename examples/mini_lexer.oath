@@ -1,0 +1,87 @@
+// Verified Mini-Lexer in Oath (Milestone 1 Preview)
+// Demonstrates:
+// - `enum TokenKind` algebraic data type with payload variant
+// - Exhaustive `match` expression
+// - `String` / `str` and bounds-checked `.byte_at(pos)`
+// - Verified `as` cast (`u8` -> `u64`)
+// - `Vec<u64>` token score stream with explicit `does [alloc]`
+// - Loop `break`, invariant, and strict termination (`decreases { src.len() - pos }`)
+
+enum TokenKind {
+    Plus,
+    Minus,
+    Star,
+    Digit(u8),
+    Other,
+}
+
+struct Token {
+    kind: TokenKind,
+    score: u64,
+}
+
+fn classify_byte(b: u8) -> Token
+    ensures { result.score <= 12 }
+{
+    if b == 43 {
+        Token { kind: TokenKind::Plus, score: 10 }
+    } else if b == 45 {
+        Token { kind: TokenKind::Minus, score: 11 }
+    } else if b == 42 {
+        Token { kind: TokenKind::Star, score: 12 }
+    } else if b >= 48 && b <= 57 {
+        let d: u8 = b - 48;
+        Token { kind: TokenKind::Digit(d), score: d as u64 }
+    } else {
+        Token { kind: TokenKind::Other, score: 0 }
+    }
+}
+
+fn token_score(tok: TokenKind) -> u64
+    ensures { result <= 255 }
+{
+    match tok {
+        TokenKind::Plus => 10,
+        TokenKind::Minus => 11,
+        TokenKind::Star => 12,
+        TokenKind::Digit(d) => d as u64,
+        TokenKind::Other => 0,
+    }
+}
+
+fn lex_and_sum(src: str) -> u64
+    does [alloc]
+    requires { src.len() <= 1000 }
+    ensures { result <= 12000 }
+{
+    let mut pos: usize = 0;
+    let mut total: u64 = 0;
+    let mut scores: Vec<u64> = Vec::new();
+    while pos < src.len()
+        invariant { pos <= src.len() && total <= pos * 12 && scores.len() <= pos }
+        decreases { src.len() - pos }
+    {
+        let b: u8 = src.byte_at(pos);
+        if b == 33 {
+            break;
+        }
+        let tok: Token = classify_byte(b);
+        let sc: u64 = tok.score;
+        scores.push(sc);
+        total = total + sc;
+        pos = pos + 1;
+    }
+    total
+}
+
+fn main()
+    does [alloc, io::stdout]
+{
+    let expr: str = "2+3*4!";
+    let s: u64 = lex_and_sum(expr);
+    let check_d: u64 = token_score(TokenKind::Digit(7));
+    println("lex_and_sum(\"2+3*4!\") =");
+    println(s);
+    println("token_score(Digit(7)) =");
+    println(check_d);
+}

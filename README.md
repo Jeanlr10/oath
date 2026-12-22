@@ -131,6 +131,10 @@ fn collatz_bounded_steps(start: u64) -> u64
 }
 ```
 
+## Oath 1.0 Roadmap
+
+We are working toward a **fixed-point self-hosting Oath compiler** targeting a **direct x86-64 Linux ELF backend** — see [ROADMAP.md](ROADMAP.md). Milestone 1 is complete (`enum`, exhaustive `match`, `String`/byte ops, verified `as` casts, `break`/`continue`, multi-file `mod`, and `result.field` in `ensures`).
+
 ## For AI Agents
 
 See [AGENTS.md](AGENTS.md) for a concise guide to writing Oath programs that pass verification without underpromising.

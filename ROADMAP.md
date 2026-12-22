@@ -1,0 +1,52 @@
+# Oath 1.0 Roadmap — Self-Hosting Verified Compiler
+
+Oath 1.0 targets a **fixed-point bootstrapped, self-hosting compiler** written in Oath itself, compiling directly to **x86-64 Linux ELF executables** with zero runtime or external compiler dependency (`rustc`, `gcc`, or `libc`).
+
+```text
+stage0 (Rust oathc) ──► compiles compiler/*.oath ──► stage1 (ELF64)
+stage1              ──► compiles compiler/*.oath ──► stage2 (ELF64)
+stage2              ──► compiles compiler/*.oath ──► stage3 (ELF64)
+Assert: sha256(stage2) == sha256(stage3)
+```
+
+Every compiler front-end and verification pass (`lexer`, `parser`, `typecheck`, `solver`, `verifier`, `backend`) will carry **zero `io::*` effects**, statically proving no out-of-bounds panics, integer overflows, or hidden side effects inside the compiler itself.
+
+---
+
+## Milestones
+
+### Milestone 1 — Core Language for Compilers *(Current)*
+- [x] Algebraic data types (`enum Name { Unit, Payload(T1, T2) }`)
+- [x] Exhaustive pattern matching (`match` with wildcards, literals, and variant bindings)
+- [x] Heap-allocated `String` (`String::new`, `String::from`, `.push_byte`, `.push_str`, `.as_str`, `.byte_at`, `.len`, `.is_empty`) tracked with `does [alloc]`
+- [x] Compile-time bounds-checked `as` integer casts (narrowing casts require SMT proof)
+- [x] Loop control flow (`break` and `continue` with invariant & termination checks)
+- [x] Multi-file module loading (`mod name;`)
+- [x] `result.field` reasoning in `ensures` clauses for struct-returning functions
+
+### Milestone 2 — System Effects & Standard Collections
+- [ ] Real `io::fs` (`read_to_string`, `write`), `io::stderr` (`eprintln`), `env::args`, and exit codes
+- [ ] Standard `Option<T>` and `Result<T, E>` (with verified `unwrap` proving `is_some`/`is_ok`)
+- [ ] Verified arena allocator (`Arena<T>` with typed index IDs) and open-addressing hash map
+
+### Milestone 3 — Verifier Upgrades for Self-Verification
+- [ ] `spec fn` pure specification helpers callable inside `requires`/`ensures`/`invariant`
+- [ ] Bounded quantifiers (`forall i in lo..hi`) for array and arena invariants (e.g., all `ExprId < arena.len()`)
+- [ ] Richer SMT support (bit-vectors/bitwise ops for x86-64 encoding, stronger `div`/`mod` lemmas)
+
+### Milestone 4 — Direct x86-64 Linux ELF Backend
+- [ ] Oath MIR lowering (SSA/three-address form with explicit stack slots and basic blocks)
+- [ ] Linear-scan register allocator (System V AMD64 ABI)
+- [ ] x86-64 instruction encoder (verified byte widths and encodings)
+- [ ] Minimal ELF64 executable writer with raw Linux syscalls (`read`, `write`, `openat`, `close`, `mmap`, `munmap`, `exit_group`)
+
+### Milestone 5 — Self-Hosting Compiler & Fixed-Point Bootstrap
+- [ ] Port compiler passes to `compiler/*.oath`:
+  - `compiler/lexer.oath` *(pure + alloc)*
+  - `compiler/parser.oath` *(pure + alloc)*
+  - `compiler/typecheck.oath` *(pure + alloc)*
+  - `compiler/solver.oath` *(pure + alloc)*
+  - `compiler/verifier.oath` *(pure + alloc)*
+  - `compiler/backend_x86.oath` *(pure + alloc)*
+  - `compiler/main.oath` *(only module with `io::fs`, `io::stdout`, `io::stderr`)*
+- [ ] Reproducible CI bootstrap check asserting `sha256(stage2) == sha256(stage3)`

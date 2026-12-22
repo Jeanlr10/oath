@@ -1,17 +1,184 @@
 use crate::ast::*;
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::{DiagKind, Diagnostic, Span};
+use std::collections::HashSet;
 
 pub fn parse_program(src: &str) -> Result<Program, Diagnostic> {
     let mut lexer = Lexer::new(src);
     let tokens = lexer.tokenize()?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_program()
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        allow_struct_lit: true,
+    };
+    let mut prog = parser.parse_program()?;
+    resolve_enum_types(&mut prog);
+    Ok(prog)
+}
+
+pub fn resolve_enum_types(prog: &mut Program) {
+    let enum_names: HashSet<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
+    if enum_names.is_empty() {
+        return;
+    }
+    for s in &mut prog.structs {
+        for f in &mut s.fields {
+            rewrite_type(&mut f.ty, &enum_names);
+        }
+        for inv in &mut s.invariants {
+            rewrite_expr(inv, &enum_names);
+        }
+    }
+    for e in &mut prog.enums {
+        for v in &mut e.variants {
+            for ft in &mut v.fields {
+                rewrite_type(ft, &enum_names);
+            }
+        }
+    }
+    for f in &mut prog.functions {
+        for p in &mut f.params {
+            rewrite_type(&mut p.ty, &enum_names);
+        }
+        rewrite_type(&mut f.ret_ty, &enum_names);
+        for req in &mut f.requires {
+            rewrite_expr(req, &enum_names);
+        }
+        for ens in &mut f.ensures {
+            rewrite_expr(ens, &enum_names);
+        }
+        if let Some(dec) = &mut f.decreases {
+            rewrite_expr(dec, &enum_names);
+        }
+        rewrite_block(&mut f.body, &enum_names);
+    }
+}
+
+fn rewrite_type(ty: &mut Type, enums: &HashSet<String>) {
+    match ty {
+        Type::Struct(name) => {
+            if enums.contains(name) {
+                *ty = Type::Enum(name.clone());
+            }
+        }
+        Type::Ref(t) | Type::MutRef(t) | Type::Slice(t) | Type::Array(t, _) | Type::Vec(t) => {
+            rewrite_type(t, enums);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_block(block: &mut Block, enums: &HashSet<String>) {
+    for stmt in &mut block.stmts {
+        match stmt {
+            Stmt::Let { ty, init, .. } => {
+                if let Some(t) = ty {
+                    rewrite_type(t, enums);
+                }
+                rewrite_expr(init, enums);
+            }
+            Stmt::Assign { target, value, .. } => {
+                if let AssignTarget::Index { index, .. } = target {
+                    rewrite_expr(index, enums);
+                }
+                rewrite_expr(value, enums);
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                rewrite_expr(cond, enums);
+                for inv in invariants {
+                    rewrite_expr(inv, enums);
+                }
+                if let Some(d) = decreases {
+                    rewrite_expr(d, enums);
+                }
+                rewrite_block(body, enums);
+            }
+            Stmt::Assert { expr, .. } => rewrite_expr(expr, enums),
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    rewrite_expr(v, enums);
+                }
+            }
+            Stmt::Expr { expr, .. } => rewrite_expr(expr, enums),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    if let Some(t) = &mut block.tail {
+        rewrite_expr(t, enums);
+    }
+}
+
+fn rewrite_expr(expr: &mut Expr, enums: &HashSet<String>) {
+    match &mut expr.kind {
+        ExprKind::Old(inner) | ExprKind::StringFrom(inner) | ExprKind::Unary { expr: inner, .. } => {
+            rewrite_expr(inner, enums);
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            rewrite_expr(inner, enums);
+            rewrite_type(ty, enums);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            rewrite_expr(lhs, enums);
+            rewrite_expr(rhs, enums);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            rewrite_expr(cond, enums);
+            rewrite_block(then_block, enums);
+            if let Some(eb) = else_block {
+                rewrite_block(eb, enums);
+            }
+        }
+        ExprKind::Call { args, .. } | ExprKind::EnumInit { args, .. } => {
+            for a in args {
+                rewrite_expr(a, enums);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rewrite_expr(receiver, enums);
+            for a in args {
+                rewrite_expr(a, enums);
+            }
+        }
+        ExprKind::Field { base, .. } => rewrite_expr(base, enums),
+        ExprKind::Index { base, index } => {
+            rewrite_expr(base, enums);
+            rewrite_expr(index, enums);
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                rewrite_expr(v, enums);
+            }
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                rewrite_expr(e, enums);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_expr(scrutinee, enums);
+            for arm in arms {
+                rewrite_expr(&mut arm.body, enums);
+            }
+        }
+        ExprKind::Block(b) => rewrite_block(b, enums),
+        _ => {}
+    }
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    allow_struct_lit: bool,
 }
 
 impl Parser {
@@ -62,22 +229,77 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, Diagnostic> {
+        let mut mods = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut functions = Vec::new();
         while !matches!(self.cur().kind, TokenKind::Eof) {
             match self.cur().kind {
+                TokenKind::Mod => {
+                    let start = self.bump().span;
+                    let (name, _) = self.expect_ident()?;
+                    let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+                    mods.push((name, start.merge(end)));
+                }
                 TokenKind::Struct => structs.push(self.parse_struct()?),
+                TokenKind::Enum => enums.push(self.parse_enum()?),
                 TokenKind::Fn => functions.push(self.parse_fn()?),
                 _ => {
                     return Err(Diagnostic::new(
                         DiagKind::ParseError,
                         self.cur().span,
-                        format!("expected `struct` or `fn`, found {:?}", self.cur().kind),
+                        format!(
+                            "expected `mod`, `struct`, `enum`, or `fn`, found {:?}",
+                            self.cur().kind
+                        ),
                     ));
                 }
             }
         }
-        Ok(Program { structs, functions })
+        Ok(Program {
+            mods,
+            structs,
+            enums,
+            functions,
+        })
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDef, Diagnostic> {
+        let start = self.expect(&TokenKind::Enum, "`enum`")?.span;
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut variants = Vec::new();
+        while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let (vname, vstart) = self.expect_ident()?;
+            let mut fields = Vec::new();
+            let mut vend = vstart;
+            if matches!(self.cur().kind, TokenKind::LParen) {
+                self.bump();
+                while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
+                    fields.push(self.parse_type()?);
+                    if matches!(self.cur().kind, TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                vend = self.expect(&TokenKind::RParen, "`)`")?.span;
+            }
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.bump();
+            }
+            variants.push(EnumVariant {
+                name: vname,
+                fields,
+                span: vstart.merge(vend),
+            });
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+        Ok(EnumDef {
+            name,
+            variants,
+            span: start.merge(end),
+        })
     }
 
     fn parse_struct(&mut self) -> Result<StructDef, Diagnostic> {
@@ -285,6 +507,7 @@ impl Parser {
                     "i64" => Type::I64,
                     "usize" => Type::Usize,
                     "str" => Type::Str,
+                    "String" => Type::String,
                     _ => Type::Struct(s),
                 })
             }
@@ -307,6 +530,16 @@ impl Parser {
                 TokenKind::While => stmts.push(self.parse_while()?),
                 TokenKind::Assert => stmts.push(self.parse_assert()?),
                 TokenKind::Return => stmts.push(self.parse_return()?),
+                TokenKind::Break => {
+                    let start = self.bump().span;
+                    let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+                    stmts.push(Stmt::Break(start.merge(end)));
+                }
+                TokenKind::Continue => {
+                    let start = self.bump().span;
+                    let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+                    stmts.push(Stmt::Continue(start.merge(end)));
+                }
                 _ => {
                     // Check for assignment: ident = ..., ident.field = ..., ident[idx] = ...
                     if let Some(assign) = self.try_parse_assign()? {
@@ -320,7 +553,10 @@ impl Parser {
                         } else if matches!(self.cur().kind, TokenKind::RBrace) {
                             tail = Some(Box::new(expr));
                             break;
-                        } else if matches!(expr.kind, ExprKind::If { .. } | ExprKind::Block(_)) {
+                        } else if matches!(
+                            expr.kind,
+                            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
+                        ) {
                             let sp = expr.span;
                             stmts.push(Stmt::Expr { expr, span: sp });
                         } else {
@@ -371,7 +607,10 @@ impl Parser {
 
     fn parse_while(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.expect(&TokenKind::While, "`while`")?.span;
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = false;
         let cond = self.parse_expr()?;
+        self.allow_struct_lit = prev;
         let mut invariants = Vec::new();
         let mut decreases = None;
         loop {
@@ -599,7 +838,7 @@ impl Parser {
     }
 
     fn parse_mul(&mut self) -> Result<Expr, Diagnostic> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_cast()?;
         loop {
             let op = match self.cur().kind {
                 TokenKind::Star => BinOp::Mul,
@@ -608,7 +847,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_cast()?;
             let sp = lhs.span.merge(rhs.span);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -620,6 +859,23 @@ impl Parser {
             };
         }
         Ok(lhs)
+    }
+
+    fn parse_cast(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_unary()?;
+        while matches!(self.cur().kind, TokenKind::As) {
+            self.bump();
+            let ty = self.parse_type()?;
+            let sp = expr.span;
+            expr = Expr {
+                kind: ExprKind::Cast {
+                    expr: Box::new(expr),
+                    ty,
+                },
+                span: sp,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
@@ -821,7 +1077,10 @@ impl Parser {
             }
             TokenKind::If => {
                 self.bump();
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = false;
                 let cond = self.parse_expr()?;
+                self.allow_struct_lit = prev;
                 let then_block = self.parse_block()?;
                 let else_block = if matches!(self.cur().kind, TokenKind::Else) {
                     self.bump();
@@ -857,6 +1116,47 @@ impl Parser {
                     span: sp,
                 })
             }
+            TokenKind::Match => {
+                self.bump();
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = false;
+                let scrutinee = self.parse_expr()?;
+                self.allow_struct_lit = prev;
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let mut arms = Vec::new();
+                while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let pstart = self.cur().span;
+                    let pattern = self.parse_pattern()?;
+                    self.expect(&TokenKind::FatArrow, "`=>`")?;
+                    let body = if matches!(self.cur().kind, TokenKind::LBrace) {
+                        let blk = self.parse_block()?;
+                        let sp = blk.span;
+                        Expr {
+                            kind: ExprKind::Block(blk),
+                            span: sp,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
+                    let arm_sp = pstart.merge(body.span);
+                    arms.push(MatchArm {
+                        pattern,
+                        body,
+                        span: arm_sp,
+                    });
+                    if matches!(self.cur().kind, TokenKind::Comma) {
+                        self.bump();
+                    }
+                }
+                let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+                Ok(Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms,
+                    },
+                    span: tok.span.merge(end),
+                })
+            }
             TokenKind::Ident(name) => {
                 self.bump();
                 if name == "Vec" && matches!(self.cur().kind, TokenKind::ColonColon) {
@@ -876,6 +1176,61 @@ impl Parser {
                         span: tok.span.merge(end),
                     });
                 }
+                if name == "String" && matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (assoc, asp) = self.expect_ident()?;
+                    if assoc == "new" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::StringNew,
+                            span: tok.span.merge(end),
+                        });
+                    } else if assoc == "from" {
+                        self.expect(&TokenKind::LParen, "`(`")?;
+                        let inner = self.parse_expr()?;
+                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::StringFrom(Box::new(inner)),
+                            span: tok.span.merge(end),
+                        });
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagKind::ParseError,
+                            asp,
+                            format!(
+                                "unknown associated function `String::{}` (expected `new` or `from`)",
+                                assoc
+                            ),
+                        ));
+                    }
+                }
+                if matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.bump();
+                    let (variant, vsp) = self.expect_ident()?;
+                    let mut args = Vec::new();
+                    let mut end = vsp;
+                    if matches!(self.cur().kind, TokenKind::LParen) {
+                        self.bump();
+                        while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.cur().kind, TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::EnumInit {
+                            enum_name: name,
+                            variant,
+                            args,
+                        },
+                        span: tok.span.merge(end),
+                    });
+                }
                 if matches!(self.cur().kind, TokenKind::LParen) {
                     self.bump();
                     let mut args = Vec::new();
@@ -892,7 +1247,8 @@ impl Parser {
                         kind: ExprKind::Call { callee: name, args },
                         span: tok.span.merge(end),
                     })
-                } else if matches!(self.cur().kind, TokenKind::LBrace)
+                } else if self.allow_struct_lit
+                    && matches!(self.cur().kind, TokenKind::LBrace)
                     && name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
                 {
                     self.bump();
@@ -924,6 +1280,71 @@ impl Parser {
                 DiagKind::ParseError,
                 tok.span,
                 format!("unexpected token `{:?}` in expression", tok.kind),
+            )),
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let tok = self.cur().clone();
+        match tok.kind {
+            TokenKind::True => {
+                self.bump();
+                Ok(Pattern::BoolLit(true))
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok(Pattern::BoolLit(false))
+            }
+            TokenKind::Int(n) => {
+                self.bump();
+                Ok(Pattern::IntLit(n))
+            }
+            TokenKind::Minus => {
+                self.bump();
+                match self.cur().kind {
+                    TokenKind::Int(n) => {
+                        self.bump();
+                        Ok(Pattern::IntLit(-n))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagKind::ParseError,
+                        self.cur().span,
+                        "expected integer literal after `-` in pattern",
+                    )),
+                }
+            }
+            TokenKind::Ident(ref s) if s == "_" => {
+                self.bump();
+                Ok(Pattern::Wildcard)
+            }
+            TokenKind::Ident(enum_name) => {
+                self.bump();
+                self.expect(&TokenKind::ColonColon, "`::`")?;
+                let (variant, _) = self.expect_ident()?;
+                let mut bindings = Vec::new();
+                if matches!(self.cur().kind, TokenKind::LParen) {
+                    self.bump();
+                    while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
+                        let (bname, _) = self.expect_ident()?;
+                        bindings.push(bname);
+                        if matches!(self.cur().kind, TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                Ok(Pattern::EnumVariant {
+                    enum_name,
+                    variant,
+                    bindings,
+                })
+            }
+            _ => Err(Diagnostic::new(
+                DiagKind::ParseError,
+                tok.span,
+                format!("unexpected token `{:?}` in pattern", tok.kind),
             )),
         }
     }

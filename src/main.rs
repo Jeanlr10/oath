@@ -1,10 +1,10 @@
 use oath::codegen::emit_rust;
-use oath::compile_and_verify;
+use oath::compile_and_verify_file;
 use oath::interp::run_program;
 use oath::verifier::VerificationReport;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 fn print_usage() {
@@ -103,7 +103,7 @@ fn main() {
         }
     };
 
-    let (prog, report) = match compile_and_verify(&src) {
+    let (prog, report) = match compile_and_verify_file(Path::new(path)) {
         Ok(ok) => ok,
         Err(diags) => {
             eprintln!(

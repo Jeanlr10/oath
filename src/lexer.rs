@@ -5,6 +5,12 @@ pub enum TokenKind {
     // Keywords
     Fn,
     Struct,
+    Enum,
+    Match,
+    Mod,
+    As,
+    Break,
+    Continue,
     Let,
     Mut,
     If,
@@ -40,6 +46,7 @@ pub enum TokenKind {
     ColonColon,
     Dot,
     Arrow,      // ->
+    FatArrow,   // =>
     Implies,    // ==>
 
     // Operators
@@ -178,6 +185,12 @@ impl<'a> Lexer<'a> {
                 let kind = match text {
                     "fn" => TokenKind::Fn,
                     "struct" => TokenKind::Struct,
+                    "enum" => TokenKind::Enum,
+                    "match" => TokenKind::Match,
+                    "mod" => TokenKind::Mod,
+                    "as" => TokenKind::As,
+                    "break" => TokenKind::Break,
+                    "continue" => TokenKind::Continue,
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,
                     "if" => TokenKind::If,
@@ -280,6 +293,10 @@ impl<'a> Lexer<'a> {
                 (b'=', Some(b'=')) => {
                     self.bump();
                     TokenKind::EqEq
+                }
+                (b'=', Some(b'>')) => {
+                    self.bump();
+                    TokenKind::FatArrow
                 }
                 (b'!', Some(b'=')) => {
                     self.bump();

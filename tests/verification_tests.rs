@@ -372,3 +372,168 @@ fn renders_source_snippet_diagnostic() {
     assert!(rendered.contains("fn f(x: u64) -> u64 {"));
     assert!(rendered.contains("^"));
 }
+
+#[test]
+fn verifies_and_runs_mini_lexer() {
+    let src = include_str!("../examples/mini_lexer.oath");
+    let (prog, report) = compile_and_verify(src).expect("mini_lexer.oath must verify");
+    assert_eq!(report.certificates.len(), 4);
+    run_program(&prog).expect("mini_lexer.oath must execute cleanly");
+    let rust = emit_rust(&prog);
+    assert!(rust.contains("enum TokenKind"));
+    assert!(rust.contains("match tok"));
+}
+
+#[test]
+fn verifies_and_runs_modular_program() {
+    let path = std::path::Path::new("examples/modular/main.oath");
+    let (prog, report) =
+        oath::compile_and_verify_file(path).expect("modular/main.oath must verify");
+    assert_eq!(report.certificates.len(), 4);
+    run_program(&prog).expect("modular/main.oath must execute cleanly");
+}
+
+#[test]
+fn rejects_non_exhaustive_match() {
+    let src = r#"
+        enum Color { Red, Green, Blue }
+        fn code(c: Color) -> u64
+            ensures { result <= 10 }
+        {
+            match c {
+                Color::Red => 1,
+                Color::Green => 2,
+            }
+        }
+    "#;
+    let err = compile_and_verify(src).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::TypeError));
+}
+
+#[test]
+fn verifies_string_ops_and_rejects_oob_and_missing_alloc() {
+    let ok_src = r#"
+        fn build_greeting() -> usize
+            does [alloc]
+            ensures { result == 6 }
+        {
+            let mut s: String = String::from("hi");
+            s.push_byte(33);
+            s.push_str("ok!");
+            let _b: u8 = s.byte_at(0);
+            s.len()
+        }
+    "#;
+    let (prog, _) = compile_and_verify(ok_src).expect("valid String ops must verify");
+    assert_eq!(oath::interp::eval_fn(&prog, "build_greeting", vec![]).unwrap(), oath::interp::Value::Int(6));
+
+    let oob_src = r#"
+        fn bad_byte(s: str) -> u8
+            ensures { result <= 255 }
+        {
+            s.byte_at(0)
+        }
+    "#;
+    let err = compile_and_verify(oob_src).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+
+    let no_alloc_src = r#"
+        fn bad_push() -> u64
+            ensures { result == 1 }
+        {
+            let mut s: String = String::new();
+            s.push_byte(65);
+            s.len()
+        }
+    "#;
+    let err2 = compile_and_verify(no_alloc_src).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::EffectError));
+}
+
+#[test]
+fn verifies_and_rejects_as_casts() {
+    let ok_src = r#"
+        fn narrow_ok(x: u64) -> u8
+            requires { x <= 200 }
+            ensures { result <= 200 }
+        {
+            x as u8
+        }
+    "#;
+    compile_and_verify(ok_src).expect("guarded narrowing cast must verify");
+
+    let bad_src = r#"
+        fn narrow_bad(x: u64) -> u8
+            requires { x <= 300 }
+            ensures { result <= 255 }
+        {
+            x as u8
+        }
+    "#;
+    let err = compile_and_verify(bad_src).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::VerificationError));
+}
+
+#[test]
+fn verifies_and_rejects_break_and_continue() {
+    let ok_src = r#"
+        fn find_first_five(n: u64) -> u64
+            requires { n <= 100 }
+            ensures { result <= n }
+        {
+            let mut i: u64 = 0;
+            while i < n
+                invariant { i <= n }
+                decreases { n - i }
+            {
+                if i == 5 {
+                    break;
+                }
+                i = i + 1;
+                continue;
+            }
+            i
+        }
+    "#;
+    compile_and_verify(ok_src).expect("valid break/continue must verify");
+
+    let outside_src = r#"
+        fn bad_break() {
+            break;
+        }
+    "#;
+    let err = compile_and_verify(outside_src).unwrap_err();
+    assert!(err.iter().any(|d| d.kind == DiagKind::TypeError));
+
+    let bad_cont_src = r#"
+        fn bad_continue(n: u64) -> u64
+            requires { n <= 10 }
+            ensures { result <= n }
+        {
+            let mut i: u64 = 0;
+            while i < n
+                invariant { i <= n }
+                decreases { n - i }
+            {
+                continue;
+            }
+            i
+        }
+    "#;
+    let err2 = compile_and_verify(bad_cont_src).unwrap_err();
+    assert!(err2.iter().any(|d| d.kind == DiagKind::VerificationError));
+}
+
+#[test]
+fn verifies_result_field_in_ensures() {
+    let src = r#"
+        struct Bounds { lo: u64, hi: u64 }
+        fn make_bounds(x: u64) -> Bounds
+            requires { x <= 50 }
+            ensures { result.lo == x && result.hi == x + 10 }
+        {
+            Bounds { lo: x, hi: x + 10 }
+        }
+    "#;
+    compile_and_verify(src).expect("result.field postcondition must verify");
+}

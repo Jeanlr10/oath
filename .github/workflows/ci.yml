@@ -13,6 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run test suite
+        env:
+          RUST_MIN_STACK: 8388608
         run: cargo test --locked || cargo test
       - name: Verify valid examples
         run: |
@@ -21,6 +23,8 @@ jobs:
           cargo run -- verify examples/binary_search.oath
           cargo run -- verify examples/verified_stack.oath
           cargo run -- verify examples/collatz_divergent.oath
+          cargo run -- verify examples/mini_lexer.oath
+          cargo run -- verify examples/modular/main.oath
       - name: Ensure underpromising example is rejected
         run: |
           ! cargo run -- verify examples/rejected_underpromise.oath
